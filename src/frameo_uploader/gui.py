@@ -1,0 +1,1576 @@
+"""Grafische Oberfläche des Frameo Uploaders (tkinter)."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from . import engine as eng
+from . import usbdcim
+from .history import SIMILAR_BITS, SentHistory
+from .imageprep import (
+    SUPPORTED_EXTENSIONS,
+    Cancelled,
+    WorkArea,
+    collect_files,
+    human_size,
+    is_supported,
+    is_video,
+)
+from .paths import asset_path, data_dir, default_config
+
+try:  # optional: Drag & Drop aus dem Explorer
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    _DND_AVAILABLE = True
+except Exception:  # pragma: no cover
+    DND_FILES = None
+    TkinterDnD = None
+    _DND_AVAILABLE = False
+
+_BaseWindow = TkinterDnD.Tk if _DND_AVAILABLE else tk.Tk
+
+
+APP_VERSION = "1.0.0"
+PROJECT_URL = "https://github.com/borje/unframeo"
+
+COLOR_MUTED = "#6b7280"
+COLOR_TEXT = "#111827"
+COLOR_ACCENT = "#2563eb"
+COLOR_ACCENT_DARK = "#1d4ed8"
+COLOR_OK = "#15803d"
+COLOR_WARN_BG = "#fff7ed"
+COLOR_WARN_BORDER = "#fdba74"
+
+FONT = "Segoe UI"
+
+
+# --------------------------------------------------------------------------
+# Einstellungen
+# --------------------------------------------------------------------------
+
+
+class Settings:
+    DEFAULTS = {
+        "frame": "",
+        "optimize": True,
+        "max_side": 0,          # 0 = Bildschirmgröße des Rahmens verwenden
+        "quality": 88,
+        "fit": False,
+        "caption": "",
+        "last_dir": "",
+        "net": "auto",
+    }
+
+    def __init__(self) -> None:
+        self.path = data_dir() / "settings.json"
+        self.values = dict(self.DEFAULTS)
+        try:
+            stored = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                self.values.update({k: v for k, v in stored.items() if k in self.DEFAULTS})
+        except (OSError, ValueError):
+            pass
+
+    def __getitem__(self, key):
+        return self.values.get(key, self.DEFAULTS.get(key))
+
+    def __setitem__(self, key, value) -> None:
+        self.values[key] = value
+
+    def save(self) -> None:
+        try:
+            self.path.write_text(
+                json.dumps(self.values, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Hauptfenster
+# --------------------------------------------------------------------------
+
+
+class App(_BaseWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("Frameo Uploader")
+        self.geometry("1120x900")
+        self.minsize(900, 620)
+
+        self.engine = eng.Engine()
+        self.settings = Settings()
+        self.history = SentHistory()
+        self.files: list[Path] = []
+        self.frames: list[eng.Frame] = []
+        self.frame_info: eng.FrameInfo | None = None
+        self.devices: list[usbdcim.UsbDevice] = []
+        # busy: ein exklusiver Vorgang läuft (Senden, Koppeln, Freigabe,
+        # Entfernen, USB-Kopie). Währenddessen startet nichts anderes.
+        self.busy = False
+        self._workers: list[threading.Thread] = []
+        self._cancel_event = threading.Event()
+        self._busy_widgets: list = []
+
+        self.q: queue.Queue = queue.Queue()
+
+        self._init_style()
+        self._build_ui()
+        self._restore_state()
+        self._poll_id = self.after(80, self._poll_queue)
+        self._startup_id = self.after(250, self._startup)
+
+    # -- Aufbau --------------------------------------------------------
+
+    def _init_style(self) -> None:
+        style = ttk.Style(self)
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        style.configure(".", font=(FONT, 10))
+        style.configure("Muted.TLabel", foreground=COLOR_MUTED)
+        style.configure("Title.TLabel", font=(FONT, 19, "bold"), foreground=COLOR_TEXT)
+        style.configure("Sub.TLabel", foreground=COLOR_MUTED, font=(FONT, 10))
+        style.configure("Section.TLabelframe.Label", font=(FONT, 10, "bold"))
+        style.configure("Hint.TLabel", foreground=COLOR_MUTED, font=(FONT, 9))
+        style.configure("Progress.Horizontal.TProgressbar", thickness=8)
+        style.configure("Treeview", rowheight=26, font=(FONT, 10))
+        style.configure("Treeview.Heading", font=(FONT, 9, "bold"))
+        try:
+            icon = asset_path("icon.ico")
+            if icon.is_file():
+                self.iconbitmap(default=str(icon))
+        except tk.TclError:
+            pass
+
+    def _build_ui(self) -> None:
+        header = tk.Frame(self, bg="white", highlightthickness=0)
+        header.pack(fill="x")
+        inner = tk.Frame(header, bg="white")
+        inner.pack(fill="x", padx=18, pady=(14, 12))
+        tk.Label(
+            inner, text="Frameo Uploader", bg="white", fg=COLOR_TEXT,
+            font=(FONT, 18, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            inner,
+            text="Fotos vom Windows-PC direkt auf den Bilderrahmen",
+            bg="white", fg=COLOR_MUTED, font=(FONT, 10),
+        ).pack(side="left", padx=(12, 0), pady=(5, 0))
+        self.header_state = tk.Label(
+            inner, text="", bg="white", fg=COLOR_MUTED, font=(FONT, 9),
+        )
+        self.header_state.pack(side="right", pady=(5, 0))
+
+        tk.Frame(self, bg="#e5e7eb", height=1).pack(fill="x")
+
+        self.banner = tk.Frame(self, bg=COLOR_WARN_BG, highlightbackground=COLOR_WARN_BORDER,
+                               highlightthickness=1)
+        banner_inner = tk.Frame(self.banner, bg=COLOR_WARN_BG)
+        banner_inner.pack(fill="x", padx=14, pady=8)
+        self.banner_text = tk.Label(
+            banner_inner,
+            text="Noch kein Rahmen gekoppelt – bitte zuerst den Code vom Rahmen eingeben.",
+            bg=COLOR_WARN_BG, fg="#9a3412", font=(FONT, 10), anchor="w",
+        )
+        self.banner_text.pack(side="left", fill="x", expand=True)
+        tk.Button(
+            banner_inner, text="Jetzt einrichten", command=lambda: self._show_tab(1),
+            bg=COLOR_WARN_BG, fg="#9a3412", relief="flat", bd=0, cursor="hand2",
+            font=(FONT, 10, "underline"),
+        ).pack(side="right")
+
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+
+        self.tab_send = ttk.Frame(self.notebook, padding=(8, 10))
+        self.tab_setup = ttk.Frame(self.notebook, padding=(8, 10))
+        self.tab_usb = ttk.Frame(self.notebook, padding=(8, 10))
+        self.tab_info = ttk.Frame(self.notebook, padding=(8, 10))
+        self.notebook.add(self.tab_send, text="  Senden  ")
+        self.notebook.add(self.tab_setup, text="  Einrichten  ")
+        self.notebook.add(self.tab_usb, text="  USB-Kabel  ")
+        self.notebook.add(self.tab_info, text="  Info  ")
+
+        self._build_send_tab()
+        self._build_setup_tab()
+        self._build_usb_tab()
+        self._build_info_tab()
+
+        bar = tk.Frame(self, bg="#f3f4f6")
+        bar.pack(fill="x", side="bottom")
+        self.status = tk.Label(
+            bar, text="Bereit.", anchor="w", bg="#f3f4f6", fg=COLOR_MUTED,
+            font=(FONT, 9), padx=12, pady=4,
+        )
+        self.status.pack(side="left")
+        self.config_label = tk.Label(
+            bar, text="", anchor="e", bg="#f3f4f6", fg="#9ca3af", font=(FONT, 8),
+            padx=12, pady=4,
+        )
+        self.config_label.pack(side="right")
+
+    # -- Reiter: Senden ------------------------------------------------
+
+    def _build_send_tab(self) -> None:
+        self.tab_send.columnconfigure(0, weight=1)
+        self.tab_send.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(self.tab_send)
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(top, text="Rahmen:").pack(side="left")
+        self.frame_var = tk.StringVar()
+        self.frame_combo = ttk.Combobox(top, textvariable=self.frame_var, state="readonly", width=34)
+        self.frame_combo.pack(side="left", padx=(6, 8))
+        self.frame_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_frame_changed())
+        self.refresh_btn = ttk.Button(top, text="Aktualisieren", command=self._refresh_frames)
+        self.refresh_btn.pack(side="left")
+        self.connection_label = ttk.Label(top, text="", style="Muted.TLabel")
+        self.connection_label.pack(side="left", padx=(12, 0))
+
+        files_box = ttk.LabelFrame(self.tab_send, text=" Bilder ", padding=(10, 8))
+        files_box.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
+        files_box.columnconfigure(0, weight=1)
+        files_box.rowconfigure(0, weight=1)
+
+        list_wrap = ttk.Frame(files_box)
+        list_wrap.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(list_wrap, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        self.file_list = tk.Listbox(
+            list_wrap, selectmode="extended", activestyle="none",
+            font=(FONT, 10), yscrollcommand=scrollbar.set, height=5,
+            borderwidth=1, relief="solid", highlightthickness=0,
+            selectbackground="#dbeafe", selectforeground=COLOR_TEXT,
+        )
+        self.file_list.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=self.file_list.yview)
+        self.file_list.bind("<Delete>", lambda _e: self._remove_selected())
+        self.file_list.bind("<Double-Button-1>", lambda _e: self._preview_selected())
+        self._enable_dnd()
+
+        bar = ttk.Frame(files_box)
+        bar.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(bar, text="Bilder hinzufügen …", command=self._add_files).pack(side="left")
+        ttk.Button(bar, text="Ordner …", command=self._add_folder).pack(side="left", padx=(6, 0))
+        self.sync_btn = ttk.Button(bar, text="Ordner abgleichen …", command=self._sync_folder)
+        self.sync_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Entfernen", command=self._remove_selected).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Leeren", command=self._clear_files).pack(side="left", padx=(6, 0))
+        self.files_summary = ttk.Label(bar, text="Keine Bilder", style="Muted.TLabel")
+        self.files_summary.pack(side="right")
+
+        options = ttk.LabelFrame(self.tab_send, text=" Optionen ", padding=(10, 8))
+        options.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        options.columnconfigure(3, weight=1)
+
+        self.optimize_var = tk.BooleanVar(value=bool(self.settings["optimize"]))
+        ttk.Checkbutton(
+            options, text="Für den Rahmen optimieren", variable=self.optimize_var,
+            command=self._update_option_state,
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(options, text="max. lange Kante:", style="Muted.TLabel").grid(
+            row=0, column=1, sticky="e", padx=(18, 4)
+        )
+        self.max_side_var = tk.StringVar()
+        self.max_side_spin = ttk.Spinbox(
+            options, from_=480, to=5120, increment=80, width=7,
+            textvariable=self.max_side_var, command=self._on_max_side,
+        )
+        self.max_side_spin.grid(row=0, column=2, sticky="w")
+        self.screen_hint = ttk.Label(options, text="", style="Hint.TLabel")
+        self.screen_hint.grid(row=0, column=3, sticky="w", padx=(10, 0))
+
+        self.fit_var = tk.BooleanVar(value=bool(self.settings["fit"]))
+        ttk.Checkbutton(
+            options, text="Ganzes Bild zeigen (nicht zuschneiden)",
+            variable=self.fit_var,
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Label(
+            options,
+            text="Ohne Haken wird der Bildschirm gefüllt; an den Rändern wird dann beschnitten.",
+            style="Hint.TLabel",
+        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=(24, 0))
+
+        ttk.Label(options, text="Bildunterschrift:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.caption_var = tk.StringVar(value=str(self.settings["caption"]))
+        caption = ttk.Entry(options, textvariable=self.caption_var)
+        caption.grid(row=3, column=1, columnspan=3, sticky="ew", pady=(8, 0))
+        caption.bind("<Return>", lambda _e: self._start_send())
+
+        action = ttk.Frame(self.tab_send)
+        action.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        self.progress = ttk.Progressbar(
+            action, mode="determinate", style="Progress.Horizontal.TProgressbar"
+        )
+        self.progress.pack(fill="x")
+        row = ttk.Frame(action)
+        row.pack(fill="x", pady=(8, 0))
+        self.action_status = ttk.Label(row, text="Bereit.", style="Muted.TLabel")
+        self.action_status.pack(side="left")
+
+        self.cancel_btn = ttk.Button(row, text="Abbrechen", command=self._cancel, state="disabled")
+        self.cancel_btn.pack(side="right")
+        self.send_btn = tk.Button(
+            row, text="Fotos senden", command=self._start_send,
+            bg=COLOR_ACCENT, fg="white", activebackground=COLOR_ACCENT_DARK,
+            activeforeground="white", relief="flat", bd=0, padx=24, pady=8,
+            font=(FONT, 10, "bold"), cursor="hand2",
+        )
+        self.send_btn.pack(side="right", padx=(0, 8))
+        self.send_btn.bind("<Enter>", lambda _e: self.send_btn.configure(bg=COLOR_ACCENT_DARK))
+        self.send_btn.bind("<Leave>", lambda _e: self.send_btn.configure(bg=COLOR_ACCENT))
+
+        # Bilderliste und Protokoll teilen sich den freien Platz.
+        self.tab_send.rowconfigure(4, weight=1)
+        log_box = ttk.LabelFrame(self.tab_send, text=" Protokoll ", padding=(6, 6))
+        log_box.grid(row=4, column=0, sticky="nsew", pady=(12, 0))
+        self.log = ScrolledText(
+            log_box, height=8, bg="#0f172a", fg="#e2e8f0",
+            insertbackground="#e2e8f0", font=("Consolas", 9),
+            relief="flat", borderwidth=0, wrap="word",
+        )
+        self.log.pack(fill="both", expand=True)
+        self.log.configure(state="disabled")
+
+    def _enable_dnd(self) -> None:
+        if not _DND_AVAILABLE:
+            return
+        for widget in (self, self.file_list):
+            try:
+                widget.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+                widget.dnd_bind("<<Drop>>", self._on_drop)  # type: ignore[attr-defined]
+            except (AttributeError, tk.TclError):
+                return
+
+    def _on_drop(self, event) -> None:
+        try:
+            paths = self.tk.splitlist(event.data)
+        except tk.TclError:
+            return
+        self._add_paths(paths)
+
+    # -- Reiter: Einrichten --------------------------------------------
+
+    def _build_setup_tab(self) -> None:
+        intro = ttk.Label(
+            self.tab_setup,
+            text=(
+                "Den Code erzeugt der Rahmen selbst: am Rahmen auf den Bildschirm tippen "
+                "und „Freund hinzufügen“ wählen. Der Code ist 12 Stunden gültig und wird "
+                "nur einmal benötigt. Der Rahmen braucht dafür Internet."
+            ),
+            wraplength=900, justify="left",
+        )
+        intro.pack(fill="x")
+
+        pair_box = ttk.LabelFrame(self.tab_setup, text=" 1. Rahmen koppeln ", padding=(12, 10))
+        pair_box.pack(fill="x", pady=(10, 0))
+        pair_box.columnconfigure(1, weight=1)
+
+        ttk.Label(pair_box, text="Code vom Rahmen:").grid(row=0, column=0, sticky="w")
+        self.code_var = tk.StringVar()
+        code_entry = ttk.Entry(
+            pair_box, textvariable=self.code_var, width=18,
+            font=("Consolas", 14),
+        )
+        code_entry.grid(row=0, column=1, sticky="w", padx=(10, 0))
+        code_entry.bind("<Return>", lambda _e: self._start_pair())
+
+        ttk.Label(pair_box, text="Name auf dem Rahmen:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.name_var = tk.StringVar(value="Windows-PC")
+        ttk.Entry(pair_box, textvariable=self.name_var, width=28).grid(
+            row=1, column=1, sticky="w", padx=(10, 0), pady=(8, 0)
+        )
+        self.pair_btn = ttk.Button(pair_box, text="Koppeln", command=self._start_pair)
+        self.pair_btn.grid(row=0, column=2, rowspan=2, sticky="e", padx=(14, 0))
+
+        help_text = ttk.Label(
+            pair_box,
+            text=(
+                "Der Name erscheint später am Rahmen als Absender. "
+                "Die Kopplung wird in einer Datei mit privatem Schlüssel gespeichert – "
+                "diese Datei ist so wertvoll wie ein Passwort."
+            ),
+            style="Hint.TLabel", wraplength=820, justify="left",
+        )
+        help_text.grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+        discover_box = ttk.LabelFrame(self.tab_setup, text=" 2. Rahmen im Netzwerk finden ", padding=(12, 10))
+        discover_box.pack(fill="both", expand=True, pady=(12, 0))
+        row = ttk.Frame(discover_box)
+        row.pack(fill="x")
+        self.discover_btn = ttk.Button(row, text="Netzwerk durchsuchen", command=self._start_discover)
+        self.discover_btn.pack(side="left")
+        self.discover_hint = ttk.Label(row, text="", style="Muted.TLabel")
+        self.discover_hint.pack(side="left", padx=(12, 0))
+        self.discover_list = tk.Listbox(
+            discover_box, height=4, font=(FONT, 9), relief="solid", borderwidth=1,
+            highlightthickness=0, activestyle="none",
+        )
+        self.discover_list.pack(fill="both", expand=True, pady=(8, 0))
+
+        paired_box = ttk.LabelFrame(self.tab_setup, text=" 3. Gekoppelte Rahmen ", padding=(12, 10))
+        paired_box.pack(fill="both", expand=True, pady=(12, 0))
+        left = ttk.Frame(paired_box)
+        left.pack(side="left", fill="both", expand=True)
+        self.paired_list = tk.Listbox(
+            left, height=4, font=(FONT, 10), relief="solid", borderwidth=1,
+            highlightthickness=0, activestyle="none",
+        )
+        self.paired_list.pack(fill="both", expand=True)
+        self.paired_list.bind("<<ListboxSelect>>", lambda _e: self._on_paired_select())
+
+        right = ttk.Frame(paired_box)
+        right.pack(side="right", fill="y", padx=(12, 0))
+        self.test_btn = ttk.Button(right, text="Verbindung testen", command=self._test_connection)
+        self.test_btn.pack(fill="x")
+        self.perm_view_btn = ttk.Button(
+            right, text="Fotos ansehen erlauben", command=lambda: self._ask_permission("view")
+        )
+        self.perm_view_btn.pack(fill="x", pady=(6, 0))
+        self.perm_manage_btn = ttk.Button(
+            right, text="Verwalten erlauben", command=lambda: self._ask_permission("manage")
+        )
+        self.perm_manage_btn.pack(fill="x", pady=(6, 0))
+        self.forget_btn = ttk.Button(right, text="Rahmen entfernen", command=self._forget_frame)
+        self.forget_btn.pack(fill="x", pady=(6, 0))
+
+        foot = ttk.Frame(self.tab_setup)
+        foot.pack(fill="x", pady=(12, 0))
+        ttk.Label(foot, text=f"Kopplungsdatei: {default_config()}", style="Hint.TLabel").pack(
+            side="left"
+        )
+        ttk.Button(foot, text="Ordner öffnen", command=self._open_config_folder).pack(side="right")
+
+    # -- Reiter: USB ---------------------------------------------------
+
+    def _build_usb_tab(self) -> None:
+        steps = (
+            "1.  Rahmen per USB-Kabel mit dem PC verbinden (Datenkabel, kein reines Ladekabel).\n"
+            "2.  Am Rahmen: Einstellungen → Fotos verwalten → Von Computer übertragen → einschalten.\n"
+            "3.  Der Rahmen erscheint als Gerät in „Dieser PC“. Hier nach Geräten suchen.\n"
+            "4.  Bilder aus dem Reiter „Senden“ werden in den Ordner DCIM kopiert und "
+            "vom Rahmen automatisch importiert.\n\n"
+            "Hinweis: Der Kabel-Modus ist der offizielle Weg von Frameo, funktioniert aber "
+            "nicht an jedem Modell. Die Übertragung über das Netzwerk (Reiter „Senden“) "
+            "ist bequemer und funktioniert ohne Kabel."
+        )
+        box = ttk.LabelFrame(self.tab_usb, text=" So funktioniert der Kabel-Modus ", padding=(12, 10))
+        box.pack(fill="x")
+        ttk.Label(box, text=steps, justify="left", wraplength=900).pack(anchor="w")
+
+        dev_box = ttk.LabelFrame(self.tab_usb, text=" Gerät ", padding=(12, 10))
+        dev_box.pack(fill="both", expand=True, pady=(12, 0))
+        row = ttk.Frame(dev_box)
+        row.pack(fill="x")
+        self.find_dev_btn = ttk.Button(row, text="Nach Geräten suchen", command=self._find_devices)
+        self.find_dev_btn.pack(side="left")
+        self.usb_hint = ttk.Label(row, text="", style="Muted.TLabel")
+        self.usb_hint.pack(side="left", padx=(12, 0))
+
+        self.usb_combo = ttk.Combobox(dev_box, state="readonly", width=70)
+        self.usb_combo.pack(fill="x", pady=(10, 0))
+
+        actions = ttk.Frame(dev_box)
+        actions.pack(fill="x", pady=(10, 0))
+        self.usb_copy_btn = ttk.Button(
+            actions, text="Bilder in DCIM kopieren", command=self._usb_copy, state="disabled"
+        )
+        self.usb_copy_btn.pack(side="left")
+        ttk.Button(actions, text="DCIM im Explorer öffnen", command=self._usb_open).pack(
+            side="left", padx=(8, 0)
+        )
+
+        self.usb_log = ScrolledText(
+            dev_box, height=8, font=("Consolas", 9), relief="solid", borderwidth=1,
+            wrap="word",
+        )
+        self.usb_log.pack(fill="both", expand=True, pady=(10, 0))
+        self.usb_log.configure(state="disabled")
+
+    # -- Reiter: Info --------------------------------------------------
+
+    def _build_info_tab(self) -> None:
+        text = tk.Text(
+            self.tab_info, wrap="word", relief="flat", borderwidth=0,
+            font=(FONT, 10), padx=10, pady=10,
+        )
+        text.pack(fill="both", expand=True)
+        text.insert(
+            "1.0",
+            f"Frameo Uploader {APP_VERSION}\n\n"
+            "Fotos vom Windows-PC auf einen Frameo-Bilderrahmen übertragen – ohne "
+            "Android-Gerät und ohne Konto.\n\n"
+            "Technik\n"
+            "Frameo-Rahmen akzeptieren Fotos ausschließlich über das eigene Protokoll "
+            "(Trifork SecureDeviceGrid). Dieses Programm nutzt dafür die "
+            "Open-Source-Engine „unframeo“, die dieses Protokoll implementiert.\n\n"
+            "Übertragungswege\n"
+            "• Netzwerk: Rahmen und PC im selben WLAN – schnell, ohne Kabel.\n"
+            "• Relay: Frameo-Server vermitteln die Verbindung, wenn der Rahmen "
+            "woanders steht (z. B. bei Verwandten).\n"
+            "• USB-Kabel: offizieller Import über den DCIM-Ordner.\n\n"
+            "Datenschutz\n"
+            "Die Kopplungsdatei enthält einen privaten Schlüssel. Wer sie besitzt, "
+            f"kann wie dieser PC Fotos senden. Sie liegt unter:\n{default_config()}\n\n"
+            "Lizenzhinweise\n"
+            "Die Engine „unframeo“ steht unter GPL-3.0-or-later und basiert auf der "
+            "C-Bibliothek opensdg. Quellen und Lizenztext siehe Projektseite.\n\n"
+            "Dieses Programm ist nicht mit Frameo ApS oder Trifork verbunden.\n",
+        )
+        text.configure(state="disabled")
+
+        links = ttk.Frame(self.tab_info)
+        links.pack(fill="x")
+        ttk.Button(links, text="unframeo auf GitHub", command=lambda: webbrowser.open(PROJECT_URL)).pack(
+            side="left"
+        )
+        ttk.Button(
+            links, text="Frameo-Hilfe: USB-Übertragung",
+            command=lambda: webbrowser.open("https://support.frameo.com/hc/en-us/articles/12109654353170"),
+        ).pack(side="left", padx=(8, 0))
+
+    # -- Zustand -------------------------------------------------------
+
+    def _restore_state(self) -> None:
+        # Alles, was während eines exklusiven Vorgangs gesperrt wird.
+        self._busy_widgets = [
+            self.send_btn, self.pair_btn, self.refresh_btn, self.test_btn,
+            self.perm_view_btn, self.perm_manage_btn, self.forget_btn,
+            self.discover_btn, self.find_dev_btn, self.sync_btn,
+        ]
+        self.max_side_var.set(str(self.settings["max_side"] or 0))
+        self._update_option_state()
+        self._refresh_files_summary()
+        self.config_label.configure(text=str(default_config()))
+
+    def _show_tab(self, index: int) -> None:
+        self.notebook.select(index)
+
+    @staticmethod
+    def _append_log(widget, text: str) -> None:
+        """Zeile anhängen. Nur mitscrollen, wenn der Nutzer gerade unten ist –
+        wer hochgescrollt hat, um etwas nachzulesen, bleibt an seiner Stelle."""
+        at_end = widget.yview()[1] >= 0.999
+        widget.configure(state="normal")
+        widget.insert("end", text.rstrip() + "\n")
+        widget.configure(state="disabled")
+        if at_end:
+            widget.see("end")
+
+    def _log(self, text: str) -> None:
+        self._append_log(self.log, text)
+
+    def _usb_log_line(self, text: str) -> None:
+        self._append_log(self.usb_log, text)
+
+    def _post(self, kind: str, payload=None) -> None:
+        self.q.put((kind, payload))
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self._log(payload)
+                elif kind == "usb_log":
+                    self._usb_log_line(payload)
+                elif kind == "status":
+                    self.action_status.configure(text=payload)
+                elif kind == "footer":
+                    self.status.configure(text=payload)
+                elif kind == "progress":
+                    self.progress.configure(value=payload)
+                elif kind == "call":
+                    payload()
+                elif kind == "send_ok":
+                    self._finish_send(True, payload)
+                elif kind == "send_fail":
+                    self._finish_send(False, payload)
+        except queue.Empty:
+            pass
+        self._poll_id = self.after(80, self._poll_queue)
+
+    def _background(self, fn) -> None:
+        """Startet ``fn`` in einem Hintergrund-Thread (nur vom Tk-Thread aus)."""
+        if not self.busy:
+            # Kurze Abfragen (Verbindungstest, Suche …) laufen nur, wenn kein
+            # exklusiver Vorgang aktiv ist; ein alter Abbruch gilt nicht mehr.
+            self.engine.reset_cancel()
+
+        def runner() -> None:
+            try:
+                fn()
+            except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+                self._post("log", f"Interner Fehler: {exc!r}")
+                self._post("status", "Interner Fehler – siehe Protokoll.")
+
+        thread = threading.Thread(target=runner, daemon=True, name="frameo-worker")
+        self._workers = [t for t in self._workers if t.is_alive()]
+        self._workers.append(thread)
+        thread.start()
+
+    def _begin_exclusive(self, cancellable: bool = True) -> None:
+        """Startet einen exklusiven Vorgang: sperrt die Bedienung und setzt
+        den Abbruch zurück."""
+        self._cancel_event.clear()
+        self.engine.reset_cancel()
+        self._set_busy(True, cancellable=cancellable)
+
+    def _refuse_if_busy(self) -> bool:
+        if self.busy:
+            self._post("status", "Bitte warten, bis der laufende Vorgang beendet ist.")
+            return True
+        return False
+
+    def _set_busy(self, busy: bool, cancellable: bool = True) -> None:
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for widget in self._busy_widgets:
+            widget.configure(state=state)
+        self.frame_combo.configure(state="disabled" if busy else "readonly")
+        if busy:
+            self.usb_copy_btn.configure(state="disabled")
+        else:
+            self.usb_copy_btn.configure(state="normal" if self._current_device() else "disabled")
+        self.cancel_btn.configure(state="normal" if busy and cancellable else "disabled")
+
+    # -- Start ---------------------------------------------------------
+
+    def _startup(self) -> None:
+        if not self.engine.available:
+            messagebox.showerror(
+                "Engine fehlt",
+                "Die Übertragungs-Engine „unframeo.exe“ wurde nicht gefunden.\n\n"
+                "Bitte das Programm vollständig entpacken bzw. neu installieren "
+                "oder tools\\build-engine.ps1 ausführen.",
+                parent=self,
+            )
+            self.header_state.configure(text="Engine fehlt")
+            return
+        self.footer_engine()
+        self._refresh_frames(initial=True)
+
+    def footer_engine(self) -> None:
+        try:
+            size = self.engine.exe.stat().st_size // (1024 * 1024)
+            self.status.configure(text=f"Bereit. Engine: {self.engine.exe.name} ({size} MB)")
+        except OSError:
+            self.status.configure(text="Bereit.")
+        self.config_label.configure(text=f"Kopplung: {self.engine.config}")
+
+    # -- Rahmenliste ---------------------------------------------------
+
+    def _refresh_frames(self, initial: bool = False) -> None:
+        if self._refuse_if_busy():
+            return
+
+        def work() -> None:
+            if not self.engine.config.exists():
+                # Erster Start: noch keine Kopplung – kein Fehler.
+                self._post("call", lambda: self._frames_loaded([], initial))
+                return
+            try:
+                frames = self.engine.frames()
+            except eng.EngineError as exc:
+                self._post("call", lambda m=str(exc): self._frames_error(m, initial))
+                return
+            self._post("call", lambda: self._frames_loaded(frames, initial))
+
+        self._background(work)
+
+    def _frames_loaded(self, frames: list[eng.Frame], initial: bool) -> None:
+        self.frames = frames
+        names = [f.name for f in frames]
+        self.frame_combo.configure(values=names)
+        self.paired_list.delete(0, "end")
+        for frame in frames:
+            mark = "★ " if frame.default else "   "
+            self.paired_list.insert("end", f"{mark}{frame.name}   ({frame.paired})")
+
+        if frames:
+            self.banner.pack_forget()
+            desired = str(self.settings["frame"])
+            if desired not in names:
+                desired = next((f.name for f in frames if f.default), names[0])
+            self.frame_var.set(desired)
+            if not self.busy:
+                self._test_connection()
+        else:
+            self.banner_text.configure(
+                text="Noch kein Rahmen gekoppelt – bitte zuerst den Code vom Rahmen eingeben."
+            )
+            self.banner.pack_forget()
+            self.banner.pack(fill="x", padx=10, pady=(8, 0), before=self.notebook)
+            self.frame_var.set("")
+            self.connection_label.configure(text="kein Rahmen gekoppelt")
+            self.header_state.configure(text="nicht gekoppelt")
+            if initial:
+                self._show_tab(1)
+
+    def _frames_error(self, message: str, initial: bool) -> None:
+        self.connection_label.configure(text="Fehler")
+        self.header_state.configure(text="Engine-Fehler")
+        if initial:
+            self.banner_text.configure(text=message.splitlines()[0])
+            self.banner.pack_forget()
+            self.banner.pack(fill="x", padx=10, pady=(8, 0), before=self.notebook)
+        else:
+            messagebox.showwarning("Rahmenliste", message, parent=self)
+
+    def _on_frame_changed(self) -> None:
+        self.settings["frame"] = self.frame_var.get()
+        self.frame_info = None
+        self.screen_hint.configure(text="")
+        self._test_connection()
+
+    def _selected_frame(self) -> str | None:
+        value = self.frame_var.get().strip()
+        return value or None
+
+    def _test_connection(self) -> None:
+        if self._refuse_if_busy():
+            return
+        frame = self._selected_frame()
+        if not frame:
+            return
+        self.connection_label.configure(text="verbinde …")
+        self.header_state.configure(text="verbinde …")
+
+        def work() -> None:
+            try:
+                info = self.engine.info(frame)
+            except eng.EngineError as exc:
+                text = str(exc).splitlines()[0]
+                self._post("call", lambda: self._info_failed(text))
+                return
+            self._post("call", lambda: self._info_loaded(info))
+
+        self._background(work)
+
+    def _info_loaded(self, info: eng.FrameInfo) -> None:
+        self.frame_info = info
+        label = info.name or info.label or "Rahmen"
+        bits = [label, info.screen]
+        if info.reached:
+            bits.append(f"über {info.reached}")
+        self.connection_label.configure(text=" · ".join(bits))
+        self.header_state.configure(text=f"verbunden · {info.screen}", fg=COLOR_OK)
+        if info.width and info.height:
+            long_side = max(info.width, info.height)
+            self.screen_hint.configure(text=f"Bildschirm: {info.screen}")
+            if not int(self.settings["max_side"] or 0):
+                self.max_side_var.set(str(long_side))
+        perms = []
+        if info.may_view:
+            perms.append("ansehen")
+        if info.may_manage:
+            perms.append("verwalten")
+        self.status.configure(
+            text=f"{label}: {info.screen}" + (f" · Rechte: {', '.join(perms)}" if perms else " · nur senden")
+        )
+
+    def _info_failed(self, text: str) -> None:
+        self.connection_label.configure(text=text)
+        self.header_state.configure(text="nicht erreichbar", fg="#b91c1c")
+
+    # -- Dateien -------------------------------------------------------
+
+    def _add_files(self) -> None:
+        patterns = " ".join(f"*{ext}" for ext in sorted(SUPPORTED_EXTENSIONS))
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            title="Bilder auswählen",
+            filetypes=[("Bilder und Videos", patterns), ("Alle Dateien", "*.*")],
+            initialdir=self.settings["last_dir"] or None,
+        )
+        if paths:
+            self.settings["last_dir"] = str(Path(paths[0]).parent)
+            self._add_paths(paths)
+
+    def _add_folder(self) -> None:
+        folder = filedialog.askdirectory(
+            parent=self, title="Ordner auswählen",
+            initialdir=self.settings["last_dir"] or None,
+        )
+        if folder:
+            self.settings["last_dir"] = folder
+            self._add_paths([folder])
+
+    def _history_key(self, frame: str) -> str:
+        """Schlüssel im Sende-Protokoll: die Geräte-Kennung des Rahmens (bleibt
+        beim Umbenennen gleich), ersatzweise sein Name."""
+        for item in self.frames:
+            if item.name == frame and item.peer:
+                return item.peer
+        return frame
+
+    def _sync_folder(self) -> None:
+        """Ordner wählen und nur Bilder in die Liste übernehmen, die laut
+        Sende-Protokoll noch nicht an den gewählten Rahmen gingen."""
+        if self._refuse_if_busy():
+            return
+        frame = self._selected_frame()
+        if not frame:
+            messagebox.showinfo(
+                "Kein Rahmen",
+                "Bitte zuerst einen Rahmen koppeln (Reiter „Einrichten“).",
+                parent=self,
+            )
+            self._show_tab(1)
+            return
+        folder = filedialog.askdirectory(
+            parent=self, title="Ordner mit dem Rahmen abgleichen",
+            initialdir=self.settings["last_dir"] or None,
+        )
+        if not folder:
+            return
+        self.settings["last_dir"] = folder
+        key = self._history_key(frame)
+
+        # Ohne bisheriges Protokoll lässt sich nicht erkennen, was schon auf dem
+        # Rahmen ist (der Rahmen liefert keine Dateinamen oder Prüfsummen).
+        mark_all = False
+        if self.history.count(key) == 0:
+            answer = messagebox.askyesnocancel(
+                "Noch kein Sende-Protokoll",
+                f"Für „{frame}“ gibt es noch kein Sende-Protokoll.\n\n"
+                "Sind die Bilder aus diesem Ordner bereits auf dem Rahmen "
+                "(früher ohne Protokoll gesendet)?\n\n"
+                "Ja – alle als bereits gesendet merken, nichts senden.\n"
+                "Nein – alle als neu behandeln und zum Senden vormerken.",
+                parent=self,
+            )
+            if answer is None:
+                return
+            mark_all = bool(answer)
+
+        self._begin_exclusive()
+        self.progress.configure(value=0)
+        self._post("status", "Ordner wird durchsucht …")
+        self._post("log", f"— Abgleich: {folder} ↔ „{frame}“ —")
+        stop = self._cancel_event.is_set
+        listed = {str(f).lower() for f in self.files}
+
+        def work() -> None:
+            new: list[Path] = []
+            known = duplicates = failed = 0
+            try:
+                found = collect_files([folder])
+                files = [f for f in found if not is_video(f)]
+                if len(found) > len(files):
+                    self._post("log", f"  {len(found) - len(files)} Video(s) nicht berücksichtigt (nur Fotos).")
+                total = len(files)
+                self._post("call", lambda: self.progress.configure(maximum=max(total, 1)))
+                seen_sha: set[str] = set()
+                seen_images: list[tuple[int, str]] = []  # (Bild-Hash, Dateiname)
+                for done, file in enumerate(files, 1):
+                    if stop():
+                        raise Cancelled()
+                    try:
+                        fp = self.history.fingerprint(file)
+                    except OSError:
+                        failed += 1
+                        continue
+                    # Doppelt im Ordner selbst: gleiche Datei oder gleiches Motiv.
+                    twin = None
+                    if fp.sha in seen_sha:
+                        twin = ""
+                    elif fp.phash is not None:
+                        for other, name in seen_images:
+                            if (other ^ fp.phash).bit_count() <= SIMILAR_BITS:
+                                twin = name
+                                break
+                    seen_sha.add(fp.sha)
+                    if fp.phash is not None:
+                        seen_images.append((fp.phash, file.name))
+
+                    if twin is not None:
+                        duplicates += 1
+                        if twin:
+                            self._post("log", f"  ähnlich im Ordner: {file.name} ≈ {twin} (übersprungen)")
+                    elif mark_all:
+                        self.history.mark_sent(key, fp, file.name)
+                        known += 1
+                    else:
+                        match = self.history.find(key, fp)
+                        if match is not None:
+                            known += 1
+                            if not match.exact:
+                                self._post(
+                                    "log",
+                                    f"  ähnlich: {file.name} ≈ bereits gesendetes "
+                                    f"{match.name} (übersprungen)",
+                                )
+                        elif str(file).lower() not in listed:
+                            new.append(file)
+                    if done % 10 == 0 or done == total:
+                        self._post("progress", done)
+                        self._post("status", f"Abgleich: {done} von {total} Dateien geprüft …")
+            except Cancelled:
+                self._post("call", lambda: self._sync_done(None, 0, 0, 0, False))
+                return
+            finally:
+                self.history.save()
+            result = (new, known, duplicates, failed, mark_all)
+            self._post("call", lambda: self._sync_done(*result))
+
+        self._background(work)
+
+    def _sync_done(self, new, known: int, duplicates: int, failed: int, marked: bool) -> None:
+        self._set_busy(False)
+        if new is None:
+            self._post("status", "Abgleich abgebrochen.")
+            self._log("✖ Abgleich abgebrochen.")
+            return
+        for file in new:
+            self.files.append(file)
+        self._refresh_files_summary()
+        parts = []
+        if marked:
+            parts.append(f"{known} als bereits gesendet gemerkt")
+        else:
+            parts.append(f"{len(new)} neu")
+            parts.append(f"{known} schon auf dem Rahmen")
+        if duplicates:
+            parts.append(f"{duplicates} doppelt im Ordner")
+        if failed:
+            parts.append(f"{failed} nicht lesbar")
+        summary = ", ".join(parts)
+        self._log(f"Abgleich: {summary}.")
+        if new:
+            self._post("status", f"Abgleich: {len(new)} neue Datei(en) vorgemerkt – „Fotos senden“ drücken.")
+        else:
+            self._post("status", f"Abgleich: nichts Neues ({summary}).")
+
+    def _add_paths(self, paths) -> None:
+        skipped: list[Path] = []
+        new_files = collect_files(paths, skipped)
+        if skipped:
+            names = ", ".join(p.name for p in skipped[:5]) + (" …" if len(skipped) > 5 else "")
+            self._log(f"Nicht übernommen (kein unterstütztes Bild-/Videoformat): {names}")
+            messagebox.showwarning(
+                "Nicht übernommen",
+                f"{len(skipped)} Datei(en) sind keine unterstützten Bilder oder Videos "
+                f"und wurden nicht übernommen:\n\n{names}",
+                parent=self,
+            )
+        if not new_files:
+            if not skipped:
+                messagebox.showinfo(
+                    "Keine Bilder gefunden",
+                    "In der Auswahl waren keine unterstützten Bild- oder Videodateien.",
+                    parent=self,
+                )
+            return
+        existing = {str(f).lower() for f in self.files}
+        added = 0
+        for file in new_files:
+            if str(file).lower() in existing:
+                continue
+            self.files.append(file)
+            existing.add(str(file).lower())
+            added += 1
+        self._refresh_files_summary()
+        self._post("status", f"{added} Datei(en) hinzugefügt.")
+
+    def _refresh_files_summary(self) -> None:
+        self.file_list.delete(0, "end")
+        total = 0
+        for index, file in enumerate(self.files, 1):
+            try:
+                size = file.stat().st_size
+            except OSError:
+                size = 0
+            total += size
+            self.file_list.insert("end", f"{index:>3}.  {file.name}    ({human_size(size)})")
+        if self.files:
+            self.files_summary.configure(text=f"{len(self.files)} Datei(en) · {human_size(total)}")
+        else:
+            self.files_summary.configure(text="Keine Bilder")
+
+    def _remove_selected(self) -> None:
+        selection = sorted(self.file_list.curselection(), reverse=True)
+        for index in selection:
+            if 0 <= index < len(self.files):
+                del self.files[index]
+        self._refresh_files_summary()
+
+    def _clear_files(self) -> None:
+        self.files.clear()
+        self._refresh_files_summary()
+
+    def _preview_selected(self) -> None:
+        selection = self.file_list.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        if 0 <= index < len(self.files):
+            file = self.files[index]
+            # Nur Bilder/Videos öffnen – nie etwas, das Windows ausführen würde.
+            if not is_supported(file) or not file.is_file():
+                return
+            try:
+                import os
+
+                os.startfile(file)  # type: ignore[attr-defined]
+            except OSError:
+                pass
+
+    def _update_option_state(self) -> None:
+        enabled = bool(self.optimize_var.get())
+        self.max_side_spin.configure(state="normal" if enabled else "disabled")
+        self._on_max_side()
+
+    def _on_max_side(self) -> None:
+        if not self.optimize_var.get():
+            return
+        try:
+            value = int(float(self.max_side_var.get()))
+        except (TypeError, ValueError):
+            return
+        self.settings["max_side"] = 0 if value <= 0 else value
+        if self.frame_info and self.frame_info.width and value <= 0:
+            self.max_side_var.set(str(max(self.frame_info.width, self.frame_info.height)))
+
+    # -- Senden --------------------------------------------------------
+
+    def _start_send(self) -> None:
+        if self.busy:
+            return
+        if not self.engine.available:
+            messagebox.showerror("Engine fehlt", "unframeo.exe wurde nicht gefunden.", parent=self)
+            return
+        frame = self._selected_frame()
+        if not frame:
+            messagebox.showinfo(
+                "Kein Rahmen",
+                "Bitte zuerst einen Rahmen koppeln (Reiter „Einrichten“).",
+                parent=self,
+            )
+            self._show_tab(1)
+            return
+        if not self.files:
+            messagebox.showinfo("Keine Bilder", "Bitte zuerst Bilder hinzufügen.", parent=self)
+            return
+
+        files = [f for f in self.files if not is_video(f)]
+        videos = len(self.files) - len(files)
+        if videos:
+            self._log(
+                f"{videos} Video(s) übersprungen – übers Netzwerk werden nur Fotos "
+                "gesendet (Videos ggf. über den Reiter „USB-Kabel“)."
+            )
+        if not files:
+            messagebox.showinfo(
+                "Keine Fotos",
+                "Die Liste enthält nur Videos. Übers Netzwerk werden nur Fotos gesendet; "
+                "Videos lassen sich über den Reiter „USB-Kabel“ übertragen.",
+                parent=self,
+            )
+            return
+        caption = self.caption_var.get()
+        fit = bool(self.fit_var.get())
+        optimize = bool(self.optimize_var.get())
+        quality = int(self.settings["quality"])
+
+        max_side: int | None = None
+        if optimize:
+            raw = self.max_side_var.get().strip()
+            try:
+                value = int(float(raw))
+            except ValueError:
+                value = 0
+            if value <= 0 and self.frame_info and self.frame_info.width:
+                value = max(self.frame_info.width, self.frame_info.height)
+            if value <= 0:
+                value = 1920
+            max_side = value
+
+        self.settings["frame"] = frame
+        self.settings["caption"] = caption
+        self.settings["fit"] = fit
+        self.settings["optimize"] = optimize
+
+        self._begin_exclusive()
+        total = len(files)
+        self.progress.configure(maximum=total, value=0)
+        self._post("status", f"Bilder werden vorbereitet: 0 von {total} …")
+        self._post("footer", "Übertragung läuft …")
+        stop = self._cancel_event.is_set
+
+        history_key = self._history_key(frame)
+
+        def work() -> None:
+            area = WorkArea()
+            prints: list = []  # Fingerabdruck je Quelldatei (oder None)
+            try:
+                self._post("log", f"— Sende {total} Datei(en) an „{frame}“ —")
+                self._post("log", f"Schritt 1/2: {total} Datei(en) vorbereiten …")
+
+                def on_item(done: int, item) -> None:
+                    try:
+                        prints.append(self.history.fingerprint(item.source))
+                    except OSError:
+                        prints.append(None)
+                    if item.path != item.source:
+                        self._post(
+                            "log",
+                            f"  {item.source.name}: {human_size(item.bytes_in)} → "
+                            f"{item.size_text} ({item.note})",
+                        )
+                    else:
+                        self._post("log", f"  {item.source.name}: {item.note or 'unverändert'}")
+                    self._post("progress", done)
+                    self._post("status", f"Bilder werden vorbereitet: {done} von {total} …")
+
+                prepared = area.prepare(
+                    files, max_side=max_side, quality=quality, stop=stop, on_item=on_item
+                )
+                volume = sum(item.bytes_out for item in prepared)
+                self._post(
+                    "log",
+                    f"Schritt 2/2: {len(prepared)} Datei(en), {human_size(volume)} "
+                    f"an „{frame}“ übertragen …",
+                )
+                self._post("progress", 0)
+                self._post("status", f"Verbinde mit „{frame}“ …")
+
+                paths = [item.path for item in prepared]
+                progress = eng.SendProgress(total=len(paths))
+
+                recorded = 0
+
+                def on_line(line: str) -> None:
+                    nonlocal recorded
+                    self._post("log", line)
+                    # Jede bestätigte Datei sofort ins Sende-Protokoll, damit
+                    # auch ein abgebrochener Durchgang nichts doppelt sendet.
+                    while recorded < len(progress.ids) and recorded < len(prepared):
+                        fp = prints[recorded]
+                        if fp is not None:
+                            self.history.mark_sent(
+                                history_key, fp, prepared[recorded].source.name,
+                                progress.ids[recorded],
+                            )
+                        recorded += 1
+                    if progress.sent:
+                        self._post("progress", progress.sent)
+                        self._post(
+                            "status",
+                            f"{progress.sent} von {progress.total} gesendet …",
+                        )
+
+                self.engine.send(
+                    paths,
+                    frame=frame,
+                    caption=caption,
+                    fit=fit,
+                    progress=progress,
+                    on_line=on_line,
+                )
+                self._post("progress", len(paths))
+                self._post("send_ok", (len(paths), area))
+            except Cancelled:
+                area.cleanup()
+                self._post("send_fail", "Abgebrochen.")
+            except eng.EngineError as exc:
+                area.cleanup()
+                self._post("send_fail", str(exc))
+            except Exception as exc:  # pragma: no cover - unerwartete Fehler
+                area.cleanup()
+                self._post("send_fail", f"Unerwarteter Fehler:\n{exc}")
+            finally:
+                self.history.save()
+
+        self._background(work)
+
+    def _finish_send(self, ok: bool, payload) -> None:
+        self._set_busy(False)
+        if ok:
+            count, area = payload
+            area.cleanup()
+            self._post("status", f"Fertig: {count} Datei(en) gesendet.")
+            self._post("footer", f"{count} Datei(en) erfolgreich übertragen.")
+            self._log("✔ Übertragung abgeschlossen.")
+            messagebox.showinfo(
+                "Gesendet",
+                f"{count} Datei(en) wurden an den Rahmen übertragen.\n\n"
+                "Der Rahmen zeigt neue Fotos je nach Einstellung sofort oder "
+                "beim nächsten Wechsel an.",
+                parent=self,
+            )
+        else:
+            self._post("status", "Übertragung fehlgeschlagen.")
+            self._post("footer", "Übertragung fehlgeschlagen.")
+            self._log("✖ " + str(payload))
+            messagebox.showerror("Übertragung fehlgeschlagen", str(payload), parent=self)
+
+    def _cancel(self) -> None:
+        self._cancel_event.set()
+        self.engine.cancel()
+        self._post("status", "Wird abgebrochen …")
+
+    # -- Koppeln -------------------------------------------------------
+
+    def _start_pair(self) -> None:
+        if self.busy:
+            return
+        code = self.code_var.get().strip().replace(" ", "")
+        if not code:
+            messagebox.showinfo(
+                "Code fehlt",
+                "Bitte den Code eingeben, den der Rahmen nach Tippen auf "
+                "„Freund hinzufügen“ anzeigt.",
+                parent=self,
+            )
+            return
+        name = self.name_var.get().strip()
+
+        self._begin_exclusive()
+        self._post("status", "Koppeln … der Rahmen muss eingeschaltet und online sein.")
+        self._post("log", f"— Koppeln mit Code {code} —")
+        self._show_tab(1)
+
+        def work() -> None:
+            try:
+                output = self.engine.pair(code, name)
+            except eng.EngineError as exc:
+                self._post("call", lambda m=str(exc): self._pair_failed(m))
+                return
+            for line in output.splitlines():
+                self._post("log", line)
+            self._post("call", self._pair_done)
+
+        self._background(work)
+
+    def _pair_done(self) -> None:
+        self._set_busy(False)
+        self.code_var.set("")
+        self._post("status", "Rahmen gekoppelt.")
+        self._refresh_frames()
+        messagebox.showinfo(
+            "Gekoppelt",
+            "Der Rahmen ist jetzt mit diesem PC verbunden.\n\n"
+            "Ab sofort lassen sich Fotos im Reiter „Senden“ übertragen – "
+            "auch wenn der Rahmen woanders steht.",
+            parent=self,
+        )
+
+    def _pair_failed(self, message: str) -> None:
+        self._set_busy(False)
+        self._post("status", "Koppeln fehlgeschlagen.")
+        self._post("log", "✖ " + message)
+        messagebox.showerror("Koppeln fehlgeschlagen", message, parent=self)
+
+    def _start_discover(self) -> None:
+        if self.busy:
+            return
+        self.discover_hint.configure(text="suche …")
+        self.discover_list.delete(0, "end")
+
+        def work() -> None:
+            try:
+                found = self.engine.discover(4)
+            except eng.EngineError as exc:
+                self._post("call", lambda m=str(exc): self._discover_failed(m))
+                return
+            self._post("call", lambda: self._discover_done(found))
+
+        self._background(work)
+
+    def _discover_done(self, found: list[eng.Discovery]) -> None:
+        self.discover_list.delete(0, "end")
+        if not found:
+            self.discover_hint.configure(
+                text="Kein Rahmen gefunden – bitte WLAN und Standby prüfen."
+            )
+            return
+        self.discover_hint.configure(text=f"{len(found)} Gerät(e) gefunden.")
+        for device in found:
+            self.discover_list.insert(
+                "end", f"{device.endpoint}   ·   {device.advertised}   ·   {device.paired_as}"
+            )
+
+    def _discover_failed(self, message: str) -> None:
+        self.discover_hint.configure(text=message.splitlines()[0])
+
+    def _on_paired_select(self) -> None:
+        selection = self.paired_list.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        if 0 <= index < len(self.frames):
+            self.frame_var.set(self.frames[index].name)
+            self._on_frame_changed()
+
+    def _ask_permission(self, kind: str) -> None:
+        if self.busy:
+            return
+        frame = self._selected_frame()
+        if not frame:
+            messagebox.showinfo("Kein Rahmen", "Bitte zuerst einen Rahmen auswählen.", parent=self)
+            return
+        self._begin_exclusive()
+        what ="Fotos ansehen" if kind == "view" else "Fotos verwalten"
+        self._post("status", f"Anfrage an den Rahmen gesendet – bitte am Rahmen bestätigen ({what}).")
+
+        def work() -> None:
+            try:
+                output = self.engine.request_permission(kind, frame)
+            except eng.EngineError as exc:
+                self._post("call", lambda m=str(exc): self._permission_done(False, m))
+                return
+            self._post("call", lambda: self._permission_done(True, output))
+
+        self._background(work)
+
+    def _permission_done(self, ok: bool, message: str) -> None:
+        self._set_busy(False)
+        if ok:
+            self._post("log", message)
+            messagebox.showinfo("Freigabe", message, parent=self)
+            self._test_connection()
+        else:
+            messagebox.showwarning("Freigabe", message, parent=self)
+
+    def _forget_frame(self) -> None:
+        if self._refuse_if_busy():
+            return
+        frame = self._selected_frame()
+        if not frame:
+            return
+        if not messagebox.askyesno(
+            "Rahmen entfernen",
+            f"Kopplung mit „{frame}“ auf diesem PC entfernen?\n\n"
+            "Der Rahmen muss danach erneut gekoppelt werden (neuer Code am Rahmen).",
+            parent=self,
+        ):
+            return
+        self._begin_exclusive(cancellable=False)
+
+        def work() -> None:
+            try:
+                self.engine.forget(frame)
+            except eng.EngineError as exc:
+                self._post("call", lambda m=str(exc): self._forget_done(m))
+                return
+            self._post("call", lambda: self._forget_done(None))
+
+        self._background(work)
+
+    def _forget_done(self, error: str | None) -> None:
+        self._set_busy(False)
+        if error:
+            messagebox.showerror("Entfernen", error, parent=self)
+            return
+        self._refresh_frames()
+
+    def _open_config_folder(self) -> None:
+        folder = self.engine.config.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            import os
+
+            os.startfile(folder)  # type: ignore[attr-defined]
+        except OSError:
+            pass
+
+    # -- USB -----------------------------------------------------------
+
+    def _find_devices(self) -> None:
+        if self._refuse_if_busy():
+            return
+        self.usb_hint.configure(text="suche …")
+
+        def work() -> None:
+            try:
+                devices = usbdcim.find_devices()
+            except Exception as exc:
+                self._post("call", lambda m=str(exc): self._usb_failed(m))
+                return
+            self._post("call", lambda: self._usb_found(devices))
+
+        self._background(work)
+
+    def _usb_found(self, devices: list[usbdcim.UsbDevice]) -> None:
+        self.devices = devices
+        with_dcim = [d for d in devices if d.has_dcim]
+        self.usb_combo.configure(values=[f"{d.name}  ({d.dcim_path})" for d in with_dcim])
+        if with_dcim:
+            self.usb_combo.current(0)
+            self.usb_copy_btn.configure(state="normal")
+            self.usb_hint.configure(text=f"{len(with_dcim)} Gerät(e) mit DCIM-Ordner gefunden.")
+        elif devices:
+            self.usb_combo.configure(values=[])
+            self.usb_copy_btn.configure(state="disabled")
+            self.usb_hint.configure(
+                text="Gerät gefunden, aber kein DCIM-Ordner – bitte am Rahmen "
+                "„Von Computer übertragen“ einschalten."
+            )
+        else:
+            self.usb_combo.configure(values=[])
+            self.usb_copy_btn.configure(state="disabled")
+            self.usb_hint.configure(
+                text="Kein Gerät gefunden. Kabel, USB-Modus am Rahmen und ggf. "
+                "den Geräte-Manager prüfen."
+            )
+
+    def _usb_failed(self, message: str) -> None:
+        self.usb_hint.configure(text=message.splitlines()[0])
+        self._usb_log_line("✖ " + message)
+
+    def _current_device(self) -> usbdcim.UsbDevice | None:
+        with_dcim = [d for d in self.devices if d.has_dcim]
+        index = self.usb_combo.current()
+        if 0 <= index < len(with_dcim):
+            return with_dcim[index]
+        return None
+
+    def _usb_copy(self) -> None:
+        if self._refuse_if_busy():
+            return
+        device = self._current_device()
+        if not device:
+            messagebox.showinfo(
+                "Kein Gerät", "Bitte zuerst nach dem angeschlossenen Rahmen suchen.", parent=self
+            )
+            return
+        if not self.files:
+            messagebox.showinfo(
+                "Keine Bilder",
+                "Bitte im Reiter „Senden“ Bilder auswählen – diese werden dann kopiert.",
+                parent=self,
+            )
+            return
+
+        files = list(self.files)
+        optimize = bool(self.optimize_var.get())
+        try:
+            max_side = int(float(self.max_side_var.get() or 0)) or None
+        except ValueError:
+            max_side = None
+        if optimize and not max_side and self.frame_info and self.frame_info.width:
+            max_side = max(self.frame_info.width, self.frame_info.height)
+
+        # Abbrechen wirkt während der Bildvorbereitung; der eigentliche
+        # Kopiervorgang über die Windows-Shell lässt sich nicht unterbrechen.
+        self._begin_exclusive()
+        self._usb_log_line(f"— Kopiere {len(files)} Datei(en) nach {device.name} —")
+        stop = self._cancel_event.is_set
+
+        def work() -> None:
+            area = WorkArea()
+            try:
+                prepared = area.prepare(files, max_side=max_side if optimize else None, stop=stop)
+                self._post("call", lambda: self.cancel_btn.configure(state="disabled"))
+                for item in prepared:
+                    self._post(
+                        "usb_log",
+                        f"  {item.source.name}: {item.size_text} ({item.note or 'unverändert'})",
+                    )
+                for item in prepared:
+                    if item.path != item.source:
+                        self._post("usb_log", f"  → {item.path.name}")
+
+                copied = usbdcim.copy_files(
+                    device.dcim_path,
+                    [p.path for p in prepared],
+                    on_line=lambda line: self._post("usb_log", "  " + line),
+                )
+                self._post("call", lambda: self._usb_done(len(prepared), len(copied)))
+            except Cancelled:
+                self._post("call", lambda: self._usb_copy_failed("Abgebrochen."))
+            except Exception as exc:
+                self._post("call", lambda m=str(exc): self._usb_copy_failed(m))
+            finally:
+                area.cleanup()
+
+        self._background(work)
+
+    def _usb_done(self, total: int, copied: int) -> None:
+        self._set_busy(False)
+        self._usb_log_line(f"✔ {copied} von {total} Datei(en) im DCIM-Ordner bestätigt.")
+        self.status.configure(text=f"USB: {copied}/{total} kopiert.")
+        if copied < total:
+            messagebox.showwarning(
+                "Teilweise kopiert",
+                f"{copied} von {total} Dateien wurden übernommen. Bitte im Explorer prüfen – "
+                "ggf. die restlichen Dateien manuell in den DCIM-Ordner ziehen.",
+                parent=self,
+            )
+        else:
+            messagebox.showinfo(
+                "Kopiert",
+                f"{copied} Datei(en) wurden in den DCIM-Ordner kopiert.\n\n"
+                "Der Rahmen importiert sie automatisch. Bitte das Kabel erst trennen, "
+                "wenn der Rahmen fertig ist.",
+                parent=self,
+            )
+
+    def _usb_copy_failed(self, message: str) -> None:
+        self._set_busy(False)
+        self._usb_log_line("✖ " + message)
+        messagebox.showerror("Kopieren fehlgeschlagen", message, parent=self)
+
+    def _usb_open(self) -> None:
+        device = self._current_device()
+        if not device:
+            messagebox.showinfo(
+                "Kein Gerät", "Bitte zuerst nach dem angeschlossenen Rahmen suchen.", parent=self
+            )
+            return
+        usbdcim.open_in_explorer(device.dcim_path)
+
+    # -- Schließen -----------------------------------------------------
+
+    def destroy(self) -> None:
+        for attr in ("_poll_id", "_startup_id"):
+            job = getattr(self, attr, None)
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        alive = [t for t in self._workers if t.is_alive()]
+        if alive:
+            self._cancel_event.set()
+            self.engine.cancel()
+            deadline = time.monotonic() + 3
+            for worker in alive:
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        self.settings.save()
+        super().destroy()
+
+
+def main() -> None:
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        # Eigene App-Kennung: sonst ordnet Windows das Fenster beim Start aus
+        # dem Quelltext pythonw.exe zu und zeigt in der Taskleiste das
+        # Python-Symbol statt des Fenster-Icons.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(  # type: ignore[attr-defined]
+            "FrameoUploader.App"
+        )
+    except Exception:
+        pass
+
+    app = App()
+    app.protocol("WM_DELETE_WINDOW", app.destroy)
+    app.mainloop()

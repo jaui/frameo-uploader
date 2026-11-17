@@ -1,0 +1,472 @@
+= Frameo Uploader
+:lang: de
+:toc: left
+:toclevels: 3
+:icons: font
+
+Fotos vom Windows-PC auf einen *Frameo-Bilderrahmen* – ohne Handy, ohne
+Konto, ohne Kabel (optional auch per USB).
+
+image::assets/screenshot.png[Senden-Reiter mit gekoppeltem Rahmen]
+
+[small]#Screenshot aus dem Testlauf mit der nachgebildeten Engine.#
+
+[[recherche]]
+== Gibt es das nicht schon? (Recherche)
+
+Frameo bietet *keine Desktop-App*; offiziell geht nur die Android-/iOS-App, ein
+USB-Kabel (nur Windows/Linux) oder eine microSD-Karte. Es gibt aber mehrere
+Open-Source-Projekte rund um die Rahmen.
+
+Grundlage der Suche: GitHub-Suche nach `frameo` (sortiert nach Stars), Prüfung
+der jeweiligen READMEs sowie die Frameo-Hilfeseiten. Stand: 12.11.2026.
+
+=== Projekte mit Foto-Upload
+
+[cols="2,1,1,1,4",options="header"]
+|===
+| Projekt | Art | Netzwerk | Windows | Bewertung
+
+| https://github.com/borje/unframeo[borje/unframeo] (★ 9)
+| Go-CLI, GPL-3.0
+| lokal *und* Frameo-Relay
+| ja
+| Reifste Implementierung: senden, auflisten, abholen, ausblenden, löschen. *Basis dieses Programms.*
+
+| https://github.com/yasoob/frameo-client[yasoob/frameo-client] („Frameo Local“, ★ 5)
+| Go + Web-Oberfläche, fertige `.exe`
+| nur lokales Netz
+| ja
+| Sehr guter Funktionsumfang inkl. Galerie; startet einen lokalen Webserver im Browser. Kein Relay, also nicht zu einem Rahmen bei Verwandten.
+
+| https://github.com/maju6406/frameo-control-api[maju6406/frameo-control-api] (★ 5)
+| REST-API/CLI über *ADB*
+| USB oder WLAN-ADB
+| ja
+| Braucht ADB-Zugriff am Rahmen (Beta-Programm, bei vielen Modellen nicht verfügbar).
+
+| https://github.com/phito/frameo-api[phito/frameo-api] (★ 15)
+| Go, ADB-Steuerung
+| USB-ADB
+| ja
+| Nur Helligkeit, Blättern, Bildschirm – kein Upload.
+|===
+
+=== Home Assistant und Steuerung
+
+[cols="2,1,1,1,4",options="header"]
+|===
+| Projekt | Art | Netzwerk | Windows | Bewertung
+
+| https://github.com/HunorLaczko/ha-frameo-control[HunorLaczko/ha-frameo-control] (★ 30)
+| Home-Assistant-Integration (Python)
+| ADB
+| –
+| Rahmen aus Home Assistant steuern; dazu passend das Backend https://github.com/HunorLaczko/ha-frameo-control-addon[ha-frameo-control-addon] (★ 19).
+
+| https://github.com/cscherpenisse/ha-photoframe-denver-frameo[cscherpenisse/ha-photoframe-denver-frameo] (★ 4)
+| HACS-Integration (Python)
+| –
+| –
+| Speziell für Denver-Rahmen mit Frameo-Software.
+
+| https://github.com/wellavelino/frameo-homeassistant-dashboard[wellavelino/frameo-homeassistant-dashboard] (★ 36)
+| Kiosk-Dashboard (JavaScript)
+| –
+| –
+| Ersetzt die Frameo-Oberfläche durch ein Home-Assistant-Dashboard. Kein Foto-Upload.
+|===
+
+=== Rahmen umbauen / Frameo ersetzen
+
+[cols="2,1,1,4",options="header"]
+|===
+| Projekt | Art | Voraussetzung | Bewertung
+
+| https://github.com/wesbos/photo-frame-dashboard[wesbos/photo-frame-dashboard] (★ 1752)
+| Anleitung + Werkzeuge (Python)
+| ADB/Root
+| Sehr ausführliche Dokumentation, um gesperrte Android-Bilderrahmen (u. a. Frameo) per ADB zu öffnen und eigene Apps zu installieren. Für Bastler, nicht für den Normalbetrieb.
+
+| https://github.com/watercrossing/frameo-pictureframes[watercrossing/frameo-pictureframes] (★ 14)
+| Python
+| Root
+| Rahmen ohne Frameo betreiben (eigene Software auf dem Gerät).
+
+| https://github.com/Manawyrm/denver-frameo-rk3126-debian[Manawyrm/denver-frameo-rk3126-debian] (★ 8)
+| C / Debian
+| Flashen
+| Mainline-Debian für Frameo-10.1"-Rahmen (Rockchip RK3126). Ersetzt die Firmware komplett.
+
+| https://github.com/agharsallah/framio[agharsallah/framio] (★ 4)
+| Kotlin
+| Root
+| Ruhiger, werbefreier Launcher für einen gerooteten Frameo-Rahmen (Android 6).
+|===
+
+=== Offizielle Wege (ohne Zusatzsoftware)
+
+* *Frameo-App* für Android/iOS – der normale Weg, aber kein Windows.
+* *USB-Kabel*: am Rahmen `Einstellungen → Fotos verwalten → Von Computer übertragen`
+  einschalten, dann Fotos in den Ordner `DCIM` kopieren. Nur Windows/Linux, nicht macOS.
+* *microSD-Karte / USB-Stick*: Fotos auf den Datenträger kopieren und am Rahmen importieren.
+
+=== Ergebnis
+
+Der einzig sinnvolle Weg ohne ADB- oder Root-Eingriffe ist das Frameo-Protokoll
+(SecureDeviceGrid). `unframeo` implementiert es als Kommandozeile. Dieses
+Projekt setzt eine native Windows-Oberfläche darauf – mit deutscher Bedienung,
+Bildoptimierung, Fortschritt und einem Kabel-Fallback, damit man nichts tippen
+muss.
+
+[[funktionen]]
+== Was dieses Programm kann
+
+* *Koppeln* per Code vom Rahmen (einmalig, 12 Stunden gültiger Code).
+* *Senden* einzelner Fotos, ganzer Auswahlen oder kompletter Ordner.
+* *Optimieren*: Bilder werden auf die Bildschirmauflösung des Rahmens
+  verkleinert (z. B. 12 MP → 1 MP). Das ist deutlich schneller und spart
+  Speicher; die Originaldateien bleiben unangetastet. Abschaltbar.
+* *Aufnahmedatum bleibt erhalten*: Die Engine überträgt als Aufnahmedatum das
+  *Dateidatum*, nicht EXIF. Das Programm setzt deshalb das Dateidatum jeder
+  gesendeten Kopie auf das EXIF-Aufnahmedatum (`DateTimeOriginal`); weicht es
+  bei einem sonst unveränderten JPEG ab (z. B. heruntergeladene Fotos), wird
+  eine bit-gleiche Kopie mit korrektem Datum gesendet.
+* *Bildunterschrift* gilt für alle Fotos eines Durchgangs und erscheint am
+  Rahmen nur, wenn dort „Bildunterschrift anzeigen“ eingeschaltet ist. Einen
+  Ort pro Foto kennt das Frameo-Protokoll nicht.
+* *Standort wird entfernt*: GPS-Daten, Fotograf, Besitzer, Seriennummern,
+  Herstellerdaten (MakerNote) und XMP werden vor dem Senden aus jeder Kopie
+  entfernt – auch wenn ein JPEG nicht verkleinert wird (dann verlustfrei, ohne
+  Neukodierung). Ausnahmen: Videos und Dateien, die Pillow nicht lesen kann
+  (z. B. HEIC ohne Zusatzmodul), gehen unverändert hinaus.
+* *Nur Bilder und Videos*: andere Dateien (PDF, Programme …) werden beim
+  Hinzufügen abgelehnt.
+* *Zuschneiden oder ganzes Bild* (Rand füllen vs. einpassen), optional mit
+  *Bildunterschrift*.
+* *Ohne Kabel* über WLAN – auch zu einem Rahmen, der woanders steht
+  (Frameo-Relay), sofern beide online sind.
+* *USB-Kabel-Modus* als Fallback: kopiert die Fotos in den `DCIM`-Ordner des
+  Rahmens, den dieser automatisch importiert. Vorhandene Dateien werden nie
+  überschrieben; bei gleichem Namen wird als `name_2.jpg` usw. kopiert.
+* *Deutsche Fehlermeldungen* statt Protokoll-Kauderwelsch.
+
+Getestet unter Windows 11. Die Netzwerkerkennung lief gegen einen echten
+Rahmen; der komplette Sendeweg ist mit einer nachgebildeten Engine automatisiert
+getestet (`tests/`). Ein echter Pairing-/Sendevorgang braucht den Code, der nur
+am Rahmen angezeigt wird.
+
+[[installation]]
+== Installation
+
+[discrete]
+=== Variante A: fertige EXE (empfohlen)
+
+. Ordner beliebig kopieren (z. B. `C:\Programme\FrameoUploader`).
+. `dist\FrameoUploader.exe` doppelklicken.
+
+Es wird nichts installiert, Python ist nicht nötig. Die EXE enthält die
+Übertragungs-Engine bereits.
+
+NOTE: Windows SmartScreen kann beim ersten Start warnen (unbekannter
+Herausgeber). Über „Weitere Informationen → Trotzdem ausführen“ starten.
+
+[discrete]
+=== Variante B: aus dem Quelltext mit Python
+
+Voraussetzung: Python 3.10+ mit tkinter (bei der Windows-Installation
+standardmäßig dabei).
+
+[source,powershell]
+----
+python -m pip install -r requirements.txt
+python run.pyw
+----
+
+Alternativ `Frameo Uploader.cmd` doppelklicken (startet ohne Konsolenfenster).
+
+[[koppeln]]
+== Erste Schritte: Rahmen koppeln
+
+. Am Rahmen: auf den Bildschirm tippen und im Menü *Freund hinzufügen*
+  (engl. _Add friend_) wählen. Erst dann zeigt der Rahmen einen Code, z. B.
+  `12345678`. Der Code ist 12 Stunden gültig. Das Programm selbst löst keinen
+  Code am Rahmen aus.
+. Der Rahmen braucht dafür Internet: Den Code vergibt der Frameo-Server.
+  Dass *Netzwerk durchsuchen* den Rahmen findet, heißt nur, dass er im
+  Heimnetz ist.
+. Im Programm: Reiter *Einrichten*.
+. Code eintragen, optional den Namen ändern (erscheint später am Rahmen als
+  Absender, Standard: `Windows-PC`), dann *Koppeln*.
+. Nach ein paar Sekunden: „Der Rahmen ist jetzt mit diesem PC verbunden.“
+
+Die Kopplung gilt dauerhaft und für alle Fotos. Der Rahmen muss dabei
+eingeschaltet und online sein.
+
+WARNING: Die Kopplungsdatei enthält einen privaten Schlüssel. Wer sie kopiert,
+kann wie dieser PC Fotos senden. Sicher aufbewahren (siehe
+<<dateien,Dateien und Speicherorte>>).
+
+[[senden]]
+== Fotos senden
+
+. Reiter *Senden*, oben den Rahmen wählen (bei nur einem Rahmen automatisch).
+. *Bilder hinzufügen …*, *Ordner …* oder Dateien aus dem Explorer in die Liste
+  ziehen (Drag & Drop, wenn `tkinterdnd2` installiert bzw. in der EXE enthalten
+  ist).
+. Optionen:
+   * *Für den Rahmen optimieren* – verkleinert auf die lange Kante des Rahmens
+     (Feld wird nach dem Verbindungstest automatisch gefüllt).
+   * *Ganzes Bild zeigen* – ohne Haken wird der Bildschirm gefüllt und an den
+     Rändern beschnitten.
+   * *Bildunterschrift* – gilt für alle Fotos dieses Durchgangs.
+. *Fotos senden*. Fortschritt und Meldungen erscheinen im Protokoll.
+
+TIP: Ein Rahmen im selben WLAN wird direkt erreicht und ist deutlich schneller
+als der Weg über das Relay.
+
+[[abgleich]]
+=== Ordner abgleichen (keine doppelten Bilder)
+
+*Ordner abgleichen …* übernimmt aus einem Ordner (mit Unterordnern) nur die
+Bilder, die noch nicht an den gewählten Rahmen gesendet wurden. Danach wie
+gewohnt *Fotos senden*.
+
+Der Rahmen selbst liefert keine Dateinamen oder Prüfsummen, deshalb führt das
+Programm ein eigenes *Sende-Protokoll* (`%APPDATA%\frameo-uploader\sent.json`).
+Jede erfolgreich gesendete Datei wird dort mit zwei Fingerabdrücken vermerkt:
+
+* *Datei-Hash* (SHA-256) – erkennt dieselbe Datei, auch umbenannt oder
+  verschoben.
+* *Bild-Hash* – erkennt dasselbe Motiv unabhängig von Größe und Kompression,
+  z. B. eine verkleinerte Kopie. Solche Treffer stehen als „ähnlich“ im
+  Protokoll. Sehr ähnliche Serienaufnahmen können ebenfalls als ähnlich gelten
+  und werden dann übersprungen – im Zweifel einzeln mit *Bilder hinzufügen …*
+  senden.
+
+Gibt es für einen Rahmen noch kein Protokoll (z. B. Bilder wurden mit einer
+älteren Version oder der Frameo-App geschickt), fragt der erste Abgleich, ob
+die Bilder des Ordners schon auf dem Rahmen sind. *Ja* merkt sie alle als
+gesendet, ohne etwas zu übertragen.
+
+NOTE: Am Rahmen gelöschte Bilder bleiben im Protokoll und werden beim Abgleich
+nicht erneut gesendet. *Bilder hinzufügen …* und *Ordner …* senden dagegen
+immer alles, was in der Liste steht.
+
+[[usb]]
+== USB-Kabel-Modus
+
+Nur für Modelle, die den offiziellen Computer-Import anbieten:
+
+. Rahmen per *Datenkabel* (kein reines Ladekabel) anschließen.
+. Am Rahmen: *Einstellungen → Fotos verwalten → Von Computer übertragen*
+  einschalten.
+. Reiter *USB-Kabel → Nach Geräten suchen*.
+. *Bilder in DCIM kopieren* – die im Reiter „Senden“ ausgewählten Fotos werden
+  (optional optimiert) in den `DCIM`-Ordner kopiert.
+. Kabel erst trennen, wenn der Rahmen fertig importiert hat.
+
+Der Modus nutzt MTP über die Windows-Shell; manche Rahmen zeigen sich nur als
+Laufwerk oder gar nicht. Dann hilft der Netzwerk-Weg.
+
+[[technik]]
+== Wie die Übertragung funktioniert
+
+Frameo-Rahmen nehmen Fotos *nicht* über eine Cloud-API an. Die App baut eine
+peer-to-peer-Verbindung über *Trifork SecureDeviceGrid* auf – ein
+verschlüsseltes Relay-Netz mit einem CurveCP-artigen Handshake – und spricht
+darüber ein eigenes Nachrichtenformat (Protobuf). Im lokalen Netz wird der
+Rahmen per mDNS gefunden und direkt angesprochen; sonst vermitteln Frameos
+Grid-Server.
+
+Dieses Programm implementiert das Protokoll nicht selbst, sondern nutzt die
+Engine *`unframeo`* (`bin\unframeo.exe`) als Unterprozess:
+
+[source,text]
+----
+Oberfläche (Python/tkinter)
+   └── unframeo.exe  ── verschlüsselt ──>  Frameo-Rahmen
+----
+
+Vorteile dieses Aufbaus: Die bewährte Protokollimplementierung bleibt
+unverändert, die Oberfläche kann abstürzen, ohne die Kopplung zu beschädigen.
+Nachteil: Die Engine ist ein eigenes GPL-Programm (siehe <<lizenz,Lizenz>>).
+
+[[probleme]]
+== Problembehandlung
+
+*„Im lokalen Netzwerk wurde kein Rahmen gefunden“*::
+  * Rahmen eingeschaltet und nicht im Standby?
+  * PC und Rahmen im selben WLAN/Subnetz? Gäste-WLANs isolieren Geräte
+    voneinander – dann funktioniert nur der Relay-Weg.
+  * Firewall: eingehende UDP-Antworten (mDNS, Port 5353) und der direkte
+    Rahmen-Port müssen erlaubt sein. Testweise die Windows-Firewall-Regel für
+    `unframeo.exe`/`FrameoUploader.exe` auf „Zulassen“ setzen.
+  * Manche Router blockieren Multicast. Der Relay-Weg greift automatisch.
+
+*„Diesen Code kennt Frameo nicht“*::
+  Code abgelaufen (12 Stunden) oder vertippt. Am Rahmen einen neuen Code
+  erzeugen.
+
+*„Der Code wurde nicht angenommen“*::
+  Ziffern prüfen; der Rahmen muss den Code noch anzeigen.
+
+*Übertragung bricht ab / dauert sehr lange*::
+  Über das Relay kann ein Foto einige Sekunden brauchen. Im selben WLAN ist es
+  ein Vielfaches schneller. Bei großen Serien in kleineren Gruppen senden.
+
+*Fotos erscheinen nicht sofort*::
+  Der Rahmen importiert im Hintergrund. Bei aktivierter Optimierung ist das
+  schneller. Prüfe am Rahmen unter _Fotos verwalten_, ob die Dateien ankamen.
+
+*HEIC-Fotos vom iPhone*::
+  Pillow kann HEIC nicht ohne Zusatzmodul lesen. Entweder Fotos als JPEG
+  exportieren oder die Optimierung ausschalten (dann wird die Datei unverändert
+  gesendet und der Rahmen entscheidet).
+
+*„Engine fehlt“*::
+  `bin\unframeo.exe` fehlt (z. B. aus einem Archiv heraus gestartet oder
+  Virenscanner hat sie entfernt). `tools\build-engine.ps1` ausführen oder die
+  EXE-Variante verwenden.
+
+[[dateien]]
+== Dateien und Speicherorte
+
+[cols="3,4",options="header"]
+|===
+| Datei | Zweck
+
+| `%APPDATA%\unframeo\config.json`
+| Kopplung inkl. privatem Schlüssel. *Sichern, nicht teilen.*
+
+| `%APPDATA%\frameo-uploader\settings.json`
+| Fenstereinstellungen (letzter Rahmen, Optionen).
+
+| `%APPDATA%\frameo-uploader\sent.json`
+| Sende-Protokoll für <<abgleich,Ordner abgleichen>>. Löschen setzt den
+  Abgleich zurück.
+|===
+
+Beide Pfade lassen sich über die Umgebungsvariablen `FRAMEO_UPLOADER_CONFIG`
+und `FRAMEO_UPLOADER_ENGINE` umbiegen (nützlich für Tests oder mehrere Personen
+am selben PC).
+
+Der Rahmen speichert diese Identität als „Freund“. Wird die Datei gelöscht,
+muss neu gekoppelt werden – dafür ist wieder der Code am Rahmen nötig.
+
+[[grenzen]]
+== Grenzen
+
+* *Nur Fotos*, keine Videos (die Engine sendet `PICTURE`-Medien). Videos in
+  der Liste werden beim Senden übers Netzwerk übersprungen und beim
+  <<abgleich,Ordner-Abgleich>> nicht berücksichtigt; per USB-Kabel werden sie
+  weiterhin kopiert.
+* Keine Alben, kein Ausblenden/Löschen aus der Oberfläche (die Engine könnte
+  es; bewusst nicht eingebaut, um versehentliches Löschen zu vermeiden).
+* Das Protokoll ist *Reverse Engineering*. Ein Frameo-Update kann es brechen;
+  dann hilft ein Update der Engine.
+* Kein offizieller Support durch Frameo. Nutzung auf eigene Verantwortung.
+
+[[bauen]]
+== Selbst bauen
+
+[source,powershell]
+----
+tools\build-engine.ps1    # baut bin\unframeo.exe aus third_party\unframeo (Go nötig)
+tools\build-exe.ps1       # baut dist\FrameoUploader.exe (PyInstaller)
+tools\make-icon.py        # erzeugt assets\icon.ico neu
+----
+
+Voraussetzungen: Go laut `third_party\unframeo\go.mod` (derzeit 1.26+) für die
+Engine, Python 3.10+ mit `pillow` und `pyinstaller` für die EXE.
+
+Der Quelltext der Engine liegt geprüft in `third_party\unframeo`, als
+Git-Submodul aus dem Fork https://github.com/jaui/unframeo, gepinnt auf den
+geprüften Commit (siehe `bin\ENGINE.txt`). Nach dem Klonen einmal holen:
+
+[source,powershell]
+----
+git clone --recurse-submodules https://github.com/jaui/frameo-uploader.git
+# oder in einem vorhandenen Klon:
+git submodule update --init
+----
+
+`build-engine.ps1` lädt nichts nach. Ein neuer Engine-Stand wird bewusst
+eingespielt und vorher geprüft:
+
+[source,powershell]
+----
+git -C third_party\unframeo fetch upstream          # borje/unframeo
+git -C third_party\unframeo checkout <commit>       # prüfen, dann bauen
+git -C third_party\unframeo push origin <commit>:refs/heads/main   # in den Fork
+git add third_party/unframeo bin/unframeo.exe bin/ENGINE.txt       # Pin + Build
+----
+
+Projektstruktur:
+
+[source,text]
+----
+assets/          Icon, Screenshot, PowerShell-Skripte für den USB-Modus
+bin/             unframeo.exe (Engine) + ENGINE.txt (Stand/Lizenz)
+licenses/        GPL-3.0 und NOTICE der Engine
+third_party/     Quelltext der Engine (unframeo, Git-Submodul)
+src/frameo_uploader/
+  engine.py      Aufruf und Auswertung von unframeo
+  imageprep.py   Verkleinern, EXIF/Datum, Formate
+  usbdcim.py     MTP/DCIM über die Windows-Shell
+  gui.py         Oberfläche
+tests/           Unit- und Durchlauf-Tests inkl. Fake-Engine
+tools/           Build-Skripte
+----
+
+[[tests]]
+== Tests
+
+[source,powershell]
+----
+python -m unittest discover -s tests
+----
+
+44 Tests: Auswertung der Engine-Ausgaben, Fehlerübersetzung, Abbruch,
+Bildoptimierung (Größe, Transparenz, Aufnahmedatum, defekte Dateien),
+Entfernen von Standort-/persönlichen Daten, Dateityp-Prüfung, USB-Kopie
+(gegen einen lokalen Ordner statt eines Geräts) und ein kompletter
+Oberflächen-Durchlauf (Koppeln, Senden, Fortschritt, Sperre und Abbruch)
+gegen eine nachgebildete Engine in `tests/fake_engine`.
+
+Die Test-Engine wird einmalig gebaut (Voraussetzung: Go):
+
+[source,powershell]
+----
+cd tests\fake_engine
+go build -o ..\bin\fake-engine.exe .
+----
+
+Ohne sie werden die betroffenen Tests übersprungen. Ein visueller Durchlauf inkl.
+Screenshot entsteht mit `python tests\smoke_send.py`.
+
+[[lizenz]]
+== Lizenz
+
+Dieses Programm steht unter *GPL-3.0-or-later*, weil es die Engine `unframeo`
+mitverteilt, die ihrerseits GPL-3.0 ist (sie portiert die C-Bibliothek
+`opensdg`).
+
+* `licenses/unframeo-GPL-3.0.txt` – Lizenztext
+* `licenses/unframeo-NOTICE.txt` – Hinweise und Herkunft
+* Quelle der Engine: https://github.com/borje/unframeo
+
+Dieses Programm ist *nicht* mit Frameo ApS oder Trifork verbunden und wird von
+beiden nicht unterstützt. „Frameo“ ist eine Marke der Frameo ApS.
+
+[[english]]
+== English summary
+
+A Windows GUI for uploading photos to Frameo digital photo frames. Frameo has
+no desktop app and no public upload API; photos travel over Trifork's
+SecureDeviceGrid with Frameo's own protocol. This tool wraps the open-source
+engine https://github.com/borje/unframeo[unframeo] (GPL-3.0) with a German
+tkinter interface: pair with the code shown on the frame, drag in photos,
+resize them to the frame's resolution, and send over LAN or relay. A USB
+fallback copies files into the frame's `DCIM` folder. Prebuilt EXE via
+`tools\build-exe.ps1`, tests via `python -m unittest discover -s tests`.

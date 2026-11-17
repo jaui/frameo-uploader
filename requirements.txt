@@ -1,0 +1,8 @@
+# Laufzeit-Abhängigkeiten des Frameo Uploaders
+pillow>=10.0
+
+# Optional: Drag & Drop aus dem Windows-Explorer
+tkinterdnd2>=0.3
+
+# Nur zum Erstellen der EXE nötig
+pyinstaller>=6.0

@@ -1,0 +1,25 @@
+Das Programm in diesem Ordner ist die Übertragungs-Engine "unframeo".
+
+Projekt:  https://github.com/borje/unframeo
+Stand:    149f60b5ac7702f2cbb0761185b0d49a7431bf3f (2026-09-23)
+Quelle:   third_party/unframeo (geprüft am 2026-11-12), Git-Submodul aus dem
+          Fork https://github.com/jaui/unframeo, gepinnt auf diesen Stand
+Gebaut:   2026-11-12 mit tools\build-engine.ps1
+          go1.26.11 windows/amd64 (GOTOOLCHAIN=go1.26.11), CGO_ENABLED=0
+          go build -trimpath -ldflags "-s -w" -o bin/unframeo.exe ./cmd/unframeo
+SHA-256:  ef175cfd186261e2882b974000643fb7653d9a30fd06542ad2f0bae2ce82a12a
+govuln:   govulncheck v1.9.0, DB 2026-11-11: Quelltext 0 Treffer; Binary mit
+          Symbolen 0 Treffer. (Die gestrippte EXE meldet pauschal Treffer in
+          x/net und x/crypto, weil Symbolnamen fehlen – Fehlalarme.)
+Lizenz:   GNU General Public License v3.0 or later (siehe licenses/unframeo-GPL-3.0.txt)
+Hinweise: siehe licenses/unframeo-NOTICE.txt
+
+Die Engine ist ein eigenständiges Programm. Dieses Projekt ruft sie als
+Unterprozess auf und stellt ihr eine grafische Oberfläche zur Seite.
+
+Selbst bauen (Windows):
+
+    tools\build-engine.ps1
+
+Das Skript baut aus third_party\unframeo mit fester Go-Version (lädt diese
+bei Bedarf geprüft über golang.org/toolchain, sonst nichts).

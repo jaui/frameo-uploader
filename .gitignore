@@ -1,0 +1,10 @@
+# Nur für Entwicklungs-Artefakte
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/bin/*.exe
+tests/fake_engine/go.sum
+gui-smoke-*.png
