@@ -1,12 +1,15 @@
 """Tests für die Engine-Hülle (mit nachgebildeter unframeo-Engine)."""
 
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from frameo_uploader import engine  # noqa: E402
 from frameo_uploader.engine import Engine, EngineError, SendProgress, translate  # noqa: E402
 
 FAKE = Path(__file__).resolve().parent / "bin" / "fake-engine.exe"
@@ -73,13 +76,81 @@ class EngineTests(unittest.TestCase):
         self.engine.pair("12345678")
         with self.assertRaises(EngineError) as ctx:
             self.engine.send([self.dir / "gibtsnicht.jpg"])
-        self.assertTrue(str(ctx.exception))
+        self.assertIn("nicht gefunden", str(ctx.exception))
+
+    def test_send_lange_liste_in_mehreren_aufrufen(self) -> None:
+        # Alle Pfade zusammen sprengen die Windows-Grenze von 32.767 Zeichen.
+        self.engine.pair("12345678")
+        files = [self._photo(f"{'x' * 100}_{i}.jpg") for i in range(400)]
+        self.assertGreater(sum(len(str(f)) for f in files), 32767)
+        with mock.patch.dict(os.environ, {"FAKE_ENGINE_DELAY_MS": "0"}):
+            result = self.engine.send(files)
+        self.assertEqual(result.sent, 400)
+        self.assertEqual(result.indices, list(range(400)))
+        self.assertEqual(len(result.ids), 400)
+
+    def test_send_laesst_unbrauchbare_dateien_aus(self) -> None:
+        self.engine.pair("12345678")
+        files = [
+            self._photo("a.jpg"), self._photo("leer.jpg", b""), self._photo("b.jpg"),
+            self._photo("abgelehnt.jpg"), self._photo("c.jpg"), self.dir / "fehlt.jpg",
+        ]
+        result = self.engine.send(files)
+        self.assertEqual(result.indices, [0, 2, 4])
+        self.assertEqual(sorted(index for index, _ in result.failed), [1, 3, 5])
+        gruende = dict(result.failed)
+        self.assertIn("leer", gruende[1])
+        self.assertIn("abgelehnt", gruende[3])
+
+    def test_send_bricht_bei_verbindungsabbruch_ab(self) -> None:
+        self.engine.pair("12345678")
+        files = [self._photo("a.jpg"), self._photo("getrennt.jpg"), self._photo("b.jpg")]
+        progress = SendProgress(total=3)
+        with self.assertRaises(EngineError):
+            self.engine.send(files, progress=progress)
+        self.assertEqual(progress.indices, [0])
+        self.assertEqual(progress.failed, [])
+
+    def test_send_gibt_nach_mehreren_ablehnungen_auf(self) -> None:
+        # Z. B. voller Speicher: nicht für jedes Foto neu verbinden.
+        self.engine.pair("12345678")
+        files = [self._photo(f"abgelehnt{i}.jpg") for i in range(10)]
+        progress = SendProgress(total=10)
+        with self.assertRaises(EngineError):
+            self.engine.send(files, progress=progress)
+        self.assertEqual(len(progress.failed), 3)
+
+    def test_send_laeuft_weiter_solange_fotos_ankommen(self) -> None:
+        self.engine.pair("12345678")
+        files = [self._photo(f"f{i}.jpg") for i in range(20)]  # 20 × 150 ms = 3 s
+        with mock.patch.object(engine, "_IDLE_SECONDS", 1.5), \
+                mock.patch.dict(os.environ, {"FAKE_ENGINE_DELAY_MS": "150"}):
+            self.assertEqual(self.engine.send(files).sent, 20)
+
+    def test_send_beendet_haengende_uebertragung(self) -> None:
+        self.engine.pair("12345678")
+        files = [self._photo("a.jpg"), self._photo("haengt.jpg")]
+        progress = SendProgress(total=2)
+        with mock.patch.object(engine, "_IDLE_SECONDS", 1.0):
+            with self.assertRaises(EngineError) as ctx:
+                self.engine.send(files, progress=progress)
+        self.assertIn("Wartezeit", str(ctx.exception))
+        self.assertEqual(progress.indices, [0])
 
     def test_discover(self) -> None:
         found = self.engine.discover(1)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].endpoint, "192.168.1.148:42554")
         self.assertEqual(found[0].paired_as, "Wohnzimmer")
+
+    def test_absendername(self) -> None:
+        self.engine.pair("12345678", "Papa")
+        self.assertEqual(self.engine.client_name(), "Papa")
+        self.engine.pair("12345678")  # weiterer Rahmen, Name unverändert
+        self.assertEqual(self.engine.client_name(), "Papa")
+        vorgabe = "nutzer@pc (the default; nothing is saved in C:\\x\\config.json)"
+        with mock.patch.object(self.engine, "_run", return_value=(0, [vorgabe])):
+            self.assertEqual(self.engine.client_name(), "nutzer@pc")
 
     def test_forget(self) -> None:
         self.engine.pair("12345678")
@@ -127,9 +198,21 @@ class EngineTests(unittest.TestCase):
 
 
 class TranslateTests(unittest.TestCase):
+    def test_ablehnung_ist_kein_berechtigungsfehler(self) -> None:
+        prefix = "unframeo: frameo: the frame refused the photo: "
+        self.assertTrue(engine._is_refusal(prefix + "the frame declined"))
+        self.assertFalse(engine._is_refusal(prefix + "this client is not authorised"))
+        self.assertIn("koppeln", translate(prefix + "this client is not authorised"))
+
     def test_code_unbekannt(self) -> None:
         text = "unframeo: the grid did not recognise that code: check it is current"
         self.assertIn("12 Stunden", translate(text))
+
+    def test_rahmen_ausgeschaltet(self) -> None:
+        text = 'unframeo: frame "Wohnzimmer" did not answer: it may be switched off or off the network'
+        self.assertIn("eingeschaltet", translate(text))
+        text = 'unframeo: frame "Wohnzimmer" refused the connection: the pairing may have been removed on the frame'
+        self.assertIn("neu koppeln", translate(text))
 
     def test_netzwerk(self) -> None:
         self.assertIn("WLAN", translate("No frame answered on this network within 2s."))

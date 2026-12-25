@@ -13,11 +13,12 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from . import engine as eng
-from . import usbdcim
+from . import imageprep, usbdcim
 from .history import SIMILAR_BITS, SentHistory
 from .imageprep import (
     SUPPORTED_EXTENSIONS,
     Cancelled,
+    Prepared,
     WorkArea,
     collect_files,
     human_size,
@@ -50,6 +51,11 @@ COLOR_WARN_BG = "#fff7ed"
 COLOR_WARN_BORDER = "#fdba74"
 
 FONT = "Segoe UI"
+
+
+def _one_line(text: str) -> str:
+    """Mehrzeilige Meldung für eine einzeilige Anzeige."""
+    return " ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
 # --------------------------------------------------------------------------
@@ -285,6 +291,9 @@ class App(_BaseWindow):
             textvariable=self.max_side_var, command=self._on_max_side,
         )
         self.max_side_spin.grid(row=0, column=2, sticky="w")
+        self.max_side_spin.bind("<Return>", lambda _e: self._on_max_side())
+        self.max_side_spin.bind("<FocusOut>", lambda _e: self._on_max_side())
+        self._max_side_shown = ""  # vom Programm eingetragen, nicht getippt
         self.screen_hint = ttk.Label(options, text="", style="Hint.TLabel")
         self.screen_hint.grid(row=0, column=3, sticky="w", padx=(10, 0))
 
@@ -385,7 +394,8 @@ class App(_BaseWindow):
         code_entry.bind("<Return>", lambda _e: self._start_pair())
 
         ttk.Label(pair_box, text="Name auf dem Rahmen:").grid(row=1, column=0, sticky="w", pady=(8, 0))
-        self.name_var = tk.StringVar(value="Windows-PC")
+        self._name_filled = "Windows-PC"  # vom Programm eingetragen, nicht getippt
+        self.name_var = tk.StringVar(value=self._name_filled)
         ttk.Entry(pair_box, textvariable=self.name_var, width=28).grid(
             row=1, column=1, sticky="w", padx=(10, 0), pady=(8, 0)
         )
@@ -547,7 +557,7 @@ class App(_BaseWindow):
             self.perm_view_btn, self.perm_manage_btn, self.forget_btn,
             self.discover_btn, self.find_dev_btn, self.sync_btn,
         ]
-        self.max_side_var.set(str(self.settings["max_side"] or 0))
+        self._show_max_side()
         self._update_option_state()
         self._refresh_files_summary()
         self.config_label.configure(text=str(default_config()))
@@ -591,13 +601,12 @@ class App(_BaseWindow):
                     self.progress.configure(value=payload)
                 elif kind == "call":
                     payload()
-                elif kind == "send_ok":
-                    self._finish_send(True, payload)
-                elif kind == "send_fail":
-                    self._finish_send(False, payload)
         except queue.Empty:
             pass
-        self._poll_id = self.after(80, self._poll_queue)
+        finally:
+            # Auch nach einem Fehler in einem Aufruf weiter abfragen – sonst käme
+            # keine Meldung mehr an und die Bedienung bliebe gesperrt.
+            self._poll_id = self.after(80, self._poll_queue)
 
     def _background(self, fn) -> None:
         """Startet ``fn`` in einem Hintergrund-Thread (nur vom Tk-Thread aus)."""
@@ -605,18 +614,38 @@ class App(_BaseWindow):
             # Kurze Abfragen (Verbindungstest, Suche …) laufen nur, wenn kein
             # exklusiver Vorgang aktiv ist; ein alter Abbruch gilt nicht mehr.
             self.engine.reset_cancel()
+        exclusive = self.busy
 
         def runner() -> None:
             try:
                 fn()
-            except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+            except Exception as exc:  # Sicherheitsnetz
                 self._post("log", f"Interner Fehler: {exc!r}")
                 self._post("status", "Interner Fehler – siehe Protokoll.")
+                if exclusive:
+                    self._post("call", lambda m=str(exc): self._exclusive_failed(m))
 
         thread = threading.Thread(target=runner, daemon=True, name="frameo-worker")
         self._workers = [t for t in self._workers if t.is_alive()]
         self._workers.append(thread)
         thread.start()
+
+    def _exclusive_failed(self, message: str) -> None:
+        """Unerwarteter Fehler in einem exklusiven Vorgang: Bedienung freigeben."""
+        self._set_busy(False)
+        messagebox.showerror("Interner Fehler", message, parent=self)
+
+    def _ask(self, question) -> bool:
+        """(Worker) Lässt ``question`` auf dem Tk-Thread fragen und wartet auf
+        die Antwort. Wird währenddessen abgebrochen: :class:`Cancelled`."""
+        answer: queue.Queue = queue.Queue()
+        self._post("call", lambda: answer.put(question()))
+        while True:
+            try:
+                return bool(answer.get(timeout=0.2))
+            except queue.Empty:
+                if self._cancel_event.is_set():
+                    raise Cancelled() from None
 
     def _begin_exclusive(self, cancellable: bool = True) -> None:
         """Startet einen exklusiven Vorgang: sperrt die Bedienung und setzt
@@ -683,11 +712,21 @@ class App(_BaseWindow):
             except eng.EngineError as exc:
                 self._post("call", lambda m=str(exc): self._frames_error(m, initial))
                 return
-            self._post("call", lambda: self._frames_loaded(frames, initial))
+            name = ""
+            if frames:
+                try:
+                    name = self.engine.client_name()
+                except eng.EngineError:
+                    pass
+            self._post("call", lambda: self._frames_loaded(frames, initial, name))
 
         self._background(work)
 
-    def _frames_loaded(self, frames: list[eng.Frame], initial: bool) -> None:
+    def _frames_loaded(self, frames: list[eng.Frame], initial: bool, sender: str = "") -> None:
+        if sender:
+            if self.name_var.get().strip() == self._name_filled:
+                self.name_var.set(sender)
+            self._name_filled = sender
         self.frames = frames
         names = [f.name for f in frames]
         self.frame_combo.configure(values=names)
@@ -701,7 +740,11 @@ class App(_BaseWindow):
             desired = str(self.settings["frame"])
             if desired not in names:
                 desired = next((f.name for f in frames if f.default), names[0])
-            self.frame_var.set(desired)
+            if desired != self.frame_var.get():
+                self.frame_var.set(desired)
+                self._on_max_side()
+                self.frame_info = None  # gehörte zum bisherigen Rahmen
+                self._show_max_side()
             if not self.busy:
                 self._test_connection()
         else:
@@ -720,7 +763,8 @@ class App(_BaseWindow):
         self.connection_label.configure(text="Fehler")
         self.header_state.configure(text="Engine-Fehler")
         if initial:
-            self.banner_text.configure(text=message.splitlines()[0])
+            self._log("✖ " + message)
+            self.banner_text.configure(text=_one_line(message))
             self.banner.pack_forget()
             self.banner.pack(fill="x", padx=10, pady=(8, 0), before=self.notebook)
         else:
@@ -728,7 +772,9 @@ class App(_BaseWindow):
 
     def _on_frame_changed(self) -> None:
         self.settings["frame"] = self.frame_var.get()
+        self._on_max_side()  # Getipptes nicht verlieren
         self.frame_info = None
+        self._show_max_side()
         self.screen_hint.configure(text="")
         self._test_connection()
 
@@ -749,15 +795,18 @@ class App(_BaseWindow):
             try:
                 info = self.engine.info(frame)
             except eng.EngineError as exc:
-                text = str(exc).splitlines()[0]
-                self._post("call", lambda: self._info_failed(text))
+                self._post("call", lambda m=str(exc): self._info_failed(frame, m))
                 return
-            self._post("call", lambda: self._info_loaded(info))
+            self._post("call", lambda: self._info_loaded(frame, info))
 
         self._background(work)
 
-    def _info_loaded(self, info: eng.FrameInfo) -> None:
+    def _info_loaded(self, frame: str, info: eng.FrameInfo) -> None:
+        if frame != self._selected_frame():
+            return  # späte Antwort eines nicht mehr gewählten Rahmens
+        self._on_max_side()  # Getipptes nicht verlieren
         self.frame_info = info
+        self._show_max_side()
         label = info.name or info.label or "Rahmen"
         bits = [label, info.screen]
         if info.reached:
@@ -765,10 +814,7 @@ class App(_BaseWindow):
         self.connection_label.configure(text=" · ".join(bits))
         self.header_state.configure(text=f"verbunden · {info.screen}", fg=COLOR_OK)
         if info.width and info.height:
-            long_side = max(info.width, info.height)
             self.screen_hint.configure(text=f"Bildschirm: {info.screen}")
-            if not int(self.settings["max_side"] or 0):
-                self.max_side_var.set(str(long_side))
         perms = []
         if info.may_view:
             perms.append("ansehen")
@@ -778,9 +824,12 @@ class App(_BaseWindow):
             text=f"{label}: {info.screen}" + (f" · Rechte: {', '.join(perms)}" if perms else " · nur senden")
         )
 
-    def _info_failed(self, text: str) -> None:
-        self.connection_label.configure(text=text)
+    def _info_failed(self, frame: str, text: str) -> None:
+        if frame != self._selected_frame():
+            return
+        self.connection_label.configure(text=_one_line(text))
         self.header_state.configure(text="nicht erreichbar", fg="#b91c1c")
+        self._log(f"✖ Verbindung zu „{frame}“: {text}")
 
     # -- Dateien -------------------------------------------------------
 
@@ -835,6 +884,10 @@ class App(_BaseWindow):
             return
         self.settings["last_dir"] = folder
         key = self._history_key(frame)
+        if not self.history.reload():
+            self._log("Das Sende-Protokoll sent.json ist nicht lesbar – bereits Gesendetes wird "
+                      "evtl. nicht erkannt. Eine beschädigte Datei wird vor dem nächsten "
+                      "Speichern als sent.defekt-….json aufgehoben.")
 
         # Ohne bisheriges Protokoll lässt sich nicht erkennen, was schon auf dem
         # Rahmen ist (der Rahmen liefert keine Dateinamen oder Prüfsummen).
@@ -862,6 +915,7 @@ class App(_BaseWindow):
 
         def work() -> None:
             new: list[Path] = []
+            present: list = []  # (Fingerabdruck, Name) der zu merkenden Bilder
             known = duplicates = failed = 0
             try:
                 found = collect_files([folder])
@@ -889,16 +943,19 @@ class App(_BaseWindow):
                             if (other ^ fp.phash).bit_count() <= SIMILAR_BITS:
                                 twin = name
                                 break
-                    seen_sha.add(fp.sha)
-                    if fp.phash is not None:
-                        seen_images.append((fp.phash, file.name))
+                    if twin is None:
+                        # Nur mit übernommenen Bildern vergleichen: sonst reicht
+                        # die Ähnlichkeit von einem übersprungenen zum nächsten.
+                        seen_sha.add(fp.sha)
+                        if fp.phash is not None:
+                            seen_images.append((fp.phash, file.name))
 
                     if twin is not None:
                         duplicates += 1
                         if twin:
                             self._post("log", f"  ähnlich im Ordner: {file.name} ≈ {twin} (übersprungen)")
                     elif mark_all:
-                        self.history.mark_sent(key, fp, file.name)
+                        present.append((fp, file.name))
                         known += 1
                     else:
                         match = self.history.find(key, fp)
@@ -915,6 +972,10 @@ class App(_BaseWindow):
                     if done % 10 == 0 or done == total:
                         self._post("progress", done)
                         self._post("status", f"Abgleich: {done} von {total} Dateien geprüft …")
+                # Erst jetzt merken: nach einem Abbruch wäre das Protokoll nur
+                # halb gefüllt, und die Frage käme beim nächsten Mal nicht mehr.
+                for fp, name in present:
+                    self.history.mark_sent(key, fp, name)
             except Cancelled:
                 self._post("call", lambda: self._sync_done(None, 0, 0, 0, False))
                 return
@@ -1028,20 +1089,67 @@ class App(_BaseWindow):
     def _update_option_state(self) -> None:
         enabled = bool(self.optimize_var.get())
         self.max_side_spin.configure(state="normal" if enabled else "disabled")
-        self._on_max_side()
 
     def _on_max_side(self) -> None:
-        if not self.optimize_var.get():
-            return
+        """Übernimmt eine Eingabe im Größenfeld. 0 (oder leer) heißt automatisch:
+        die Größe folgt dem Bildschirm des gewählten Rahmens."""
+        text = self.max_side_var.get().strip()
+        if text == self._max_side_shown:
+            return  # steht noch da, was das Programm eingetragen hat
         try:
-            value = int(float(self.max_side_var.get()))
-        except (TypeError, ValueError):
-            return
-        self.settings["max_side"] = 0 if value <= 0 else value
-        if self.frame_info and self.frame_info.width and value <= 0:
-            self.max_side_var.set(str(max(self.frame_info.width, self.frame_info.height)))
+            self.settings["max_side"] = max(0, int(float(text or 0)))
+        except (ValueError, OverflowError):
+            pass  # keine Zahl: bisherigen Wert wieder anzeigen
+        self._show_max_side()
+
+    def _show_max_side(self) -> None:
+        value = int(self.settings["max_side"] or 0) or self._frame_side()
+        self._max_side_shown = str(value)
+        self.max_side_var.set(self._max_side_shown)
+
+    def _frame_side(self) -> int:
+        """Lange Kante des gewählten Rahmens, 0 = unbekannt."""
+        info = self.frame_info
+        return max(info.width, info.height) if info and info.width else 0
+
+    def _target_side(self) -> int | None:
+        """Lange Kante, auf die Bilder verkleinert werden (None = gar nicht)."""
+        if not self.optimize_var.get():
+            return None
+        self._on_max_side()
+        return int(self.settings["max_side"] or 0) or self._frame_side() or 1920
 
     # -- Senden --------------------------------------------------------
+
+    def _sendable(self, prepared: list[Prepared], skipped: list[str]) -> list[Prepared]:
+        """(Worker) Lässt Dateien aus, die sich nicht übertragen lassen. Fotos,
+        aus denen sich persönliche Daten nicht entfernen ließen, gehen nur nach
+        Rückfrage hinaus. ``skipped`` erhält je Datei „Name: Grund“."""
+        unclean = [item for item in prepared if item.unclean]
+        allowed = bool(unclean) and self._ask(lambda: self._confirm_unclean(unclean))
+        items = []
+        for item in prepared:
+            if item.error:
+                skipped.append(f"{item.source.name}: {item.error}")
+            elif item.unclean and not allowed:
+                skipped.append(
+                    f"{item.source.name}: Standort/persönliche Daten nicht entfernbar – {item.note}"
+                )
+            else:
+                items.append(item)
+        return items
+
+    def _confirm_unclean(self, items: list[Prepared]) -> bool:
+        names = "\n".join(f"• {item.source.name}" for item in items[:8])
+        if len(items) > 8:
+            names += f"\n… und {len(items) - 8} weitere"
+        return messagebox.askyesno(
+            "Standort nicht entfernbar",
+            f"{len(items)} Bild(er) ließen sich nicht verarbeiten:\n\n{names}\n\n"
+            "Darin können Standort und persönliche Daten stehen.\n"
+            "Trotzdem im Original übertragen? „Nein“ lässt sie aus.",
+            icon="warning", default="no", parent=self,
+        )
 
     def _start_send(self) -> None:
         if self.busy:
@@ -1079,26 +1187,13 @@ class App(_BaseWindow):
             return
         caption = self.caption_var.get()
         fit = bool(self.fit_var.get())
-        optimize = bool(self.optimize_var.get())
         quality = int(self.settings["quality"])
-
-        max_side: int | None = None
-        if optimize:
-            raw = self.max_side_var.get().strip()
-            try:
-                value = int(float(raw))
-            except ValueError:
-                value = 0
-            if value <= 0 and self.frame_info and self.frame_info.width:
-                value = max(self.frame_info.width, self.frame_info.height)
-            if value <= 0:
-                value = 1920
-            max_side = value
+        max_side = self._target_side()
 
         self.settings["frame"] = frame
         self.settings["caption"] = caption
         self.settings["fit"] = fit
-        self.settings["optimize"] = optimize
+        self.settings["optimize"] = max_side is not None
 
         self._begin_exclusive()
         total = len(files)
@@ -1110,17 +1205,22 @@ class App(_BaseWindow):
         history_key = self._history_key(frame)
 
         def work() -> None:
-            area = WorkArea()
-            prints: list = []  # Fingerabdruck je Quelldatei (oder None)
+            area = None
+            prints: dict = {}  # Fingerabdruck je Quelldatei (oder None)
+            items: list[Prepared] = []
+            skipped: list[str] = []
+            progress = eng.SendProgress(total=total)
+            error = None
             try:
+                area = WorkArea()
                 self._post("log", f"— Sende {total} Datei(en) an „{frame}“ —")
                 self._post("log", f"Schritt 1/2: {total} Datei(en) vorbereiten …")
 
-                def on_item(done: int, item) -> None:
+                def on_item(done: int, item: Prepared) -> None:
                     try:
-                        prints.append(self.history.fingerprint(item.source))
+                        prints[item.source] = self.history.fingerprint(item.source)
                     except OSError:
-                        prints.append(None)
+                        prints[item.source] = None
                     if item.path != item.source:
                         self._post(
                             "log",
@@ -1128,25 +1228,28 @@ class App(_BaseWindow):
                             f"{item.size_text} ({item.note})",
                         )
                     else:
-                        self._post("log", f"  {item.source.name}: {item.note or 'unverändert'}")
+                        self._post(
+                            "log", f"  {item.source.name}: {item.error or item.note or 'unverändert'}"
+                        )
                     self._post("progress", done)
                     self._post("status", f"Bilder werden vorbereitet: {done} von {total} …")
 
                 prepared = area.prepare(
                     files, max_side=max_side, quality=quality, stop=stop, on_item=on_item
                 )
-                volume = sum(item.bytes_out for item in prepared)
+                items = self._sendable(prepared, skipped)
+                if not items:
+                    raise eng.EngineError("Keine der Dateien lässt sich senden.")
+                volume = sum(item.bytes_out for item in items)
                 self._post(
                     "log",
-                    f"Schritt 2/2: {len(prepared)} Datei(en), {human_size(volume)} "
+                    f"Schritt 2/2: {len(items)} Datei(en), {human_size(volume)} "
                     f"an „{frame}“ übertragen …",
                 )
                 self._post("progress", 0)
                 self._post("status", f"Verbinde mit „{frame}“ …")
 
-                paths = [item.path for item in prepared]
-                progress = eng.SendProgress(total=len(paths))
-
+                progress.total = len(items)
                 recorded = 0
 
                 def on_line(line: str) -> None:
@@ -1154,12 +1257,12 @@ class App(_BaseWindow):
                     self._post("log", line)
                     # Jede bestätigte Datei sofort ins Sende-Protokoll, damit
                     # auch ein abgebrochener Durchgang nichts doppelt sendet.
-                    while recorded < len(progress.ids) and recorded < len(prepared):
-                        fp = prints[recorded]
+                    while recorded < len(progress.ids):
+                        source = items[progress.indices[recorded]].source
+                        fp = prints.get(source)
                         if fp is not None:
                             self.history.mark_sent(
-                                history_key, fp, prepared[recorded].source.name,
-                                progress.ids[recorded],
+                                history_key, fp, source.name, progress.ids[recorded]
                             )
                         recorded += 1
                     if progress.sent:
@@ -1170,49 +1273,71 @@ class App(_BaseWindow):
                         )
 
                 self.engine.send(
-                    paths,
+                    [item.path for item in items],
                     frame=frame,
                     caption=caption,
                     fit=fit,
                     progress=progress,
                     on_line=on_line,
                 )
-                self._post("progress", len(paths))
-                self._post("send_ok", (len(paths), area))
             except Cancelled:
-                area.cleanup()
-                self._post("send_fail", "Abgebrochen.")
+                error = "Abgebrochen."
             except eng.EngineError as exc:
-                area.cleanup()
-                self._post("send_fail", str(exc))
+                error = str(exc)
             except Exception as exc:  # pragma: no cover - unerwartete Fehler
-                area.cleanup()
-                self._post("send_fail", f"Unerwarteter Fehler:\n{exc}")
+                error = f"Unerwarteter Fehler:\n{exc}"
             finally:
+                if area is not None:
+                    area.cleanup()
                 self.history.save()
+            for index, reason in progress.failed:
+                skipped.append(f"{items[index].source.name}: {_one_line(reason)}")
+            sent = [items[index].source for index in progress.indices]
+            self._post("call", lambda: self._finish_send(sent, skipped, error))
 
         self._background(work)
 
-    def _finish_send(self, ok: bool, payload) -> None:
+    def _finish_send(self, sent: list[Path], skipped: list[str], error: str | None) -> None:
+        """Bestätigte Fotos verlassen die Liste: ein erneutes „Fotos senden“
+        überträgt nur, was noch fehlt."""
         self._set_busy(False)
-        if ok:
-            count, area = payload
-            area.cleanup()
+        if sent:
+            done = set(sent)
+            self.files[:] = [f for f in self.files if f not in done]
+            self._refresh_files_summary()
+        for line in skipped:
+            self._log(f"  nicht gesendet: {line}")
+        details = ""
+        if skipped:
+            details = f"\n\n{len(skipped)} Datei(en) wurden nicht gesendet:\n" + "\n".join(
+                f"• {line}" for line in skipped[:8]
+            )
+            if len(skipped) > 8:
+                details += "\n… weitere siehe Protokoll"
+
+        count = len(sent)
+        if error is None:
             self._post("status", f"Fertig: {count} Datei(en) gesendet.")
             self._post("footer", f"{count} Datei(en) erfolgreich übertragen.")
             self._log("✔ Übertragung abgeschlossen.")
-            messagebox.showinfo(
+            show = messagebox.showwarning if skipped else messagebox.showinfo
+            show(
                 "Gesendet",
                 f"{count} Datei(en) wurden an den Rahmen übertragen.\n\n"
                 "Der Rahmen zeigt neue Fotos je nach Einstellung sofort oder "
-                "beim nächsten Wechsel an.",
+                "beim nächsten Wechsel an." + details,
                 parent=self,
             )
         else:
+            if count:
+                error += (
+                    f"\n\n{count} Datei(en) sind schon auf dem Rahmen und wurden aus der "
+                    "Liste genommen. „Fotos senden“ überträgt nur noch den Rest."
+                )
             self._post("status", "Übertragung fehlgeschlagen.")
             self._post("footer", "Übertragung fehlgeschlagen.")
-            self._log("✖ " + str(payload))
-            messagebox.showerror("Übertragung fehlgeschlagen", str(payload), parent=self)
+            self._log("✖ " + error)
+            messagebox.showerror("Übertragung fehlgeschlagen", error + details, parent=self)
 
     def _cancel(self) -> None:
         self._cancel_event.set()
@@ -1234,6 +1359,9 @@ class App(_BaseWindow):
             )
             return
         name = self.name_var.get().strip()
+        if self.frames and name == self._name_filled:
+            # Der Name gilt für alle Rahmen: nur ändern, wenn er geändert wurde.
+            name = ""
 
         self._begin_exclusive()
         self._post("status", "Koppeln … der Rahmen muss eingeschaltet und online sein.")
@@ -1301,7 +1429,8 @@ class App(_BaseWindow):
             )
 
     def _discover_failed(self, message: str) -> None:
-        self.discover_hint.configure(text=message.splitlines()[0])
+        self.discover_hint.configure(text=_one_line(message))
+        self._log("✖ Netzwerksuche: " + message)
 
     def _on_paired_select(self) -> None:
         selection = self.paired_list.curselection()
@@ -1425,7 +1554,7 @@ class App(_BaseWindow):
             )
 
     def _usb_failed(self, message: str) -> None:
-        self.usb_hint.configure(text=message.splitlines()[0])
+        self.usb_hint.configure(text=_one_line(message))
         self._usb_log_line("✖ " + message)
 
     def _current_device(self) -> usbdcim.UsbDevice | None:
@@ -1453,13 +1582,8 @@ class App(_BaseWindow):
             return
 
         files = list(self.files)
-        optimize = bool(self.optimize_var.get())
-        try:
-            max_side = int(float(self.max_side_var.get() or 0)) or None
-        except ValueError:
-            max_side = None
-        if optimize and not max_side and self.frame_info and self.frame_info.width:
-            max_side = max(self.frame_info.width, self.frame_info.height)
+        quality = int(self.settings["quality"])
+        max_side = self._target_side()
 
         # Abbrechen wirkt während der Bildvorbereitung; der eigentliche
         # Kopiervorgang über die Windows-Shell lässt sich nicht unterbrechen.
@@ -1468,22 +1592,27 @@ class App(_BaseWindow):
         stop = self._cancel_event.is_set
 
         def work() -> None:
-            area = WorkArea()
+            area = None
+            skipped: list[str] = []
             try:
-                prepared = area.prepare(files, max_side=max_side if optimize else None, stop=stop)
+                area = WorkArea()
+                prepared = area.prepare(files, max_side=max_side, quality=quality, stop=stop)
+                items = self._sendable(prepared, skipped)
                 self._post("call", lambda: self.cancel_btn.configure(state="disabled"))
-                for item in prepared:
+                for line in skipped:
+                    self._post("usb_log", f"  nicht kopiert: {line}")
+                for item in items:
                     self._post(
                         "usb_log",
                         f"  {item.source.name}: {item.size_text} ({item.note or 'unverändert'})",
                     )
-                for item in prepared:
+                for item in items:
                     if item.path != item.source:
                         self._post("usb_log", f"  → {item.path.name}")
 
                 copied = usbdcim.copy_files(
                     device.dcim_path,
-                    [p.path for p in prepared],
+                    [item.path for item in items],
                     on_line=lambda line: self._post("usb_log", "  " + line),
                 )
                 self._post("call", lambda: self._usb_done(len(prepared), len(copied)))
@@ -1492,7 +1621,8 @@ class App(_BaseWindow):
             except Exception as exc:
                 self._post("call", lambda m=str(exc): self._usb_copy_failed(m))
             finally:
-                area.cleanup()
+                if area is not None:
+                    area.cleanup()
 
         self._background(work)
 
@@ -1548,11 +1678,26 @@ class App(_BaseWindow):
             deadline = time.monotonic() + 3
             for worker in alive:
                 worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        self.history.save()  # falls die Datei beim letzten Mal gesperrt war
+        self._on_max_side()
         self.settings.save()
         super().destroy()
 
 
 def main() -> None:
+    if imageprep.Image is None:
+        # Ohne Pillow ließen sich Standort und persönliche Daten nicht entfernen.
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(
+            "Pillow fehlt",
+            "Das Python-Paket „pillow“ ist nicht installiert. Ohne es lassen sich Fotos "
+            "weder verkleinern noch von Standortdaten befreien.\n\n"
+            "Bitte ausführen: python -m pip install -r requirements.txt",
+            parent=root,
+        )
+        root.destroy()
+        return
     try:
         import ctypes
 

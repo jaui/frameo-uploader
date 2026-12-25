@@ -1,15 +1,22 @@
-# Baut aus dem Python-Quelltext eine eigenständige Windows-Anwendung
+﻿# Baut aus dem Python-Quelltext eine eigenständige Windows-Anwendung
 # (dist\FrameoUploader.exe). Python muss dafür nicht installiert bleiben.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\build-exe.ps1
 
 $ErrorActionPreference = "Stop"
+
+# Fragt nur nach, ob Python die Module findet. Ein fehlgeschlagener Import
+# schriebe auf stderr, und das bräche unter PowerShell 5.1 das Skript ab.
+function Test-PythonModule([string[]]$Name) {
+    python -c "import sys, importlib.util as u; sys.exit(0 if all(map(u.find_spec, sys.argv[1:])) else 1)" @Name
+    return $LASTEXITCODE -eq 0
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 Write-Host "Prüfe Abhängigkeiten ..."
-python -c "import PIL, PyInstaller" 2>$null
-if ($LASTEXITCODE -ne 0) {
+if (-not (Test-PythonModule PIL, PyInstaller)) {
     Write-Host "Installiere pillow und pyinstaller ..."
     python -m pip install --upgrade pillow pyinstaller
 }
@@ -19,8 +26,7 @@ if (-not (Test-Path "bin\unframeo.exe")) {
 }
 
 $dnd = "false"
-python -c "import tkinterdnd2" 2>$null
-if ($LASTEXITCODE -eq 0) { $dnd = "true" }
+if (Test-PythonModule tkinterdnd2) { $dnd = "true" }
 
 $args = @(
     "-m", "PyInstaller",

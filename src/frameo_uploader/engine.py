@@ -19,11 +19,27 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .imageprep import file_problem
 from .paths import app_dir, default_config, resource_dir
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 APP_NAME = "Frameo Uploader"
+
+# Windows erlaubt 32.767 Zeichen je Befehlszeile; längere Listen gehen in
+# mehreren Aufrufen hinaus.
+_MAX_COMMAND = 32_000
+
+# Beim Senden wird abgebrochen, wenn so lange kein Foto bestätigt wurde
+# (Sekunden), zuzüglich der Zeit für das größte Foto bei _MIN_RATE Bytes/s.
+_IDLE_SECONDS = 300.0
+_MIN_RATE = 50_000
+
+# Mehr kann das Protokoll nicht beschreiben (32-Bit-Größe).
+_MAX_BYTES = 2**31 - 1
+
+# So viele Fotos darf der Rahmen in Folge ablehnen, bevor abgebrochen wird.
+_MAX_REFUSED = 3
 
 
 def find_engine() -> Path | None:
@@ -87,10 +103,12 @@ class SendProgress:
     total: int
     sent: int = 0
     current: str = ""
-    failed: list[str] = field(default_factory=list)
-    # Kennung jedes bestätigten Fotos, in Sende-Reihenfolge: ids[k] gehört
-    # zur k-ten übergebenen Datei (die Engine sendet strikt nacheinander).
+    # Nicht gesendete Dateien: (Index in der übergebenen Liste, Grund).
+    failed: list[tuple[int, str]] = field(default_factory=list)
+    # Jedes bestätigte Foto in Sende-Reihenfolge: ids[k] ist die Kennung am
+    # Rahmen, indices[k] der Index in der übergebenen Liste.
     ids: list[int] = field(default_factory=list)
+    indices: list[int] = field(default_factory=list)
 
 
 class EngineError(RuntimeError):
@@ -132,6 +150,14 @@ _HINTS: list[tuple[str, str]] = [
         "selben WLAN hängen und eingeschaltet sein.",
     ),
     (
+        "did not answer",
+        "Der Rahmen antwortet nicht. Ist er eingeschaltet und mit dem WLAN verbunden?",
+    ),
+    (
+        "refused the connection",
+        "Der Rahmen lehnt diesen PC ab, evtl. wurde er dort entfernt. Bitte neu koppeln.",
+    ),
+    (
         "context deadline exceeded",
         "Zeitüberschreitung: Der Rahmen hat nicht rechtzeitig geantwortet. "
         "Bitte prüfen, ob er eingeschaltet und online ist.",
@@ -147,6 +173,19 @@ _HINTS: list[tuple[str, str]] = [
     (
         "no such host",
         "Der Server ist nicht erreichbar. Bitte die Internetverbindung prüfen.",
+    ),
+    (
+        "not authorised",
+        "Der Rahmen kennt diesen PC nicht mehr. Bitte im Reiter „Einrichten“ neu koppeln.",
+    ),
+    (
+        "may not do that",
+        "Dafür fehlt die Freigabe am Rahmen. Bitte „Zugriff anfordern“ nutzen und "
+        "am Rahmen „Zulassen“ antippen.",
+    ),
+    (
+        "refused the photo",
+        "Der Rahmen hat das Foto abgelehnt.",
     ),
     (
         "not permitted",
@@ -247,8 +286,11 @@ class Engine:
         args: list[str],
         *,
         timeout: float = 180.0,
+        restart_timeout: bool = False,
         on_line=None,
     ) -> tuple[int, list[str]]:
+        """Startet die Engine. Nach ``timeout`` Sekunden wird sie beendet; mit
+        ``restart_timeout`` beginnt die Frist bei jeder Ausgabezeile neu."""
         cmd = self.command(args)
         lines: list[str] = []
 
@@ -287,9 +329,13 @@ class Engine:
                 except OSError:
                     pass
 
-        timer = threading.Timer(timeout, watchdog)
-        timer.daemon = True
-        timer.start()
+        def start_timer() -> threading.Timer:
+            timer = threading.Timer(timeout, watchdog)
+            timer.daemon = True
+            timer.start()
+            return timer
+
+        timer = start_timer()
 
         try:
             assert proc.stdout is not None
@@ -298,6 +344,9 @@ class Engine:
                 if not line:
                     continue
                 lines.append(line)
+                if restart_timeout:
+                    timer.cancel()
+                    timer = start_timer()
                 if on_line:
                     on_line(line)
             proc.wait()
@@ -376,6 +425,12 @@ class Engine:
         code, lines = self._run(["name", name.strip()], timeout=30)
         self._check(code, lines)
         return "\n".join(lines)
+
+    def client_name(self) -> str:
+        """Name, unter dem die Rahmen diesen PC anzeigen (gilt für alle)."""
+        code, lines = self._run(["name"], timeout=30)
+        text = self._check(code, lines).strip()
+        return re.sub(r" \(the default; nothing is saved in .*\)$", "", text)
 
     def info(self, frame: str | None = None) -> FrameInfo:
         args = ["-discover", "5s"]
@@ -461,9 +516,12 @@ class Engine:
         progress: SendProgress | None = None,
         on_line=None,
     ) -> SendProgress:
-        """Sendet alle Dateien in einem Durchgang (eine Verbindung)."""
+        """Sendet alle Dateien der Reihe nach.
+
+        Dateien, die sich nicht senden lassen oder die der Rahmen ablehnt,
+        landen in ``progress.failed``; die übrigen gehen trotzdem hinaus."""
         progress = progress or SendProgress(total=len(files))
-        args = ["-timeout", "30m", "-discover", "5s"]
+        args = ["-discover", "5s"]
         if frame:
             args += ["-frame", frame]
         if caption.strip():
@@ -471,22 +529,107 @@ class Engine:
         if fit:
             args += ["-fit"]
         args.append("send")
-        args += [str(p) for p in files]
 
-        sent_re = re.compile(r"^Sent .+ as (\d+)\.$")
+        def drop_bad(indices: list[int]) -> list[int]:
+            good = []
+            for index in indices:
+                problem = _send_problem(files[index])
+                if problem:
+                    progress.failed.append((index, problem))
+                else:
+                    good.append(index)
+            return good
+
+        rest = drop_bad(list(range(len(files))))
+        refused = 0
+        while rest:
+            batch = self._fit_command(args, files, rest)
+            before = progress.sent
+            try:
+                self._send_batch(args, files, batch, progress, on_line)
+            except EngineError as exc:
+                rest = rest[progress.sent - before:]
+                if progress.sent > before:
+                    refused = 0
+                if rest and _is_refusal(exc.raw):
+                    progress.failed.append((rest.pop(0), str(exc)))
+                    refused += 1
+                    if refused >= _MAX_REFUSED:
+                        raise
+                    continue
+                # Ist inzwischen eine Datei verschwunden, ohne sie weitermachen.
+                good = drop_bad(rest)
+                if len(good) == len(rest):
+                    raise
+                rest = good
+            else:
+                rest = rest[len(batch):]
+                refused = 0
+
+        if progress.failed and not progress.sent:
+            raise EngineError(progress.failed[0][1])
+        return progress
+
+    def _fit_command(self, args: list[str], files: list[Path], indices: list[int]) -> list[int]:
+        """So viele Dateien vom Anfang der Liste, wie in eine Befehlszeile passen."""
+        length = len(subprocess.list2cmdline(self.command(args)))
+        for count, index in enumerate(indices):
+            length += 1 + len(subprocess.list2cmdline([str(files[index])]))
+            if length > _MAX_COMMAND and count:
+                return indices[:count]
+        return indices
+
+    def _send_batch(
+        self, args: list[str], files: list[Path], batch: list[int], progress: SendProgress, on_line
+    ) -> None:
+        """Ein Aufruf der Engine (eine Verbindung) für die Dateien ``batch``."""
+        largest = max(files[index].stat().st_size for index in batch)
+        idle = _IDLE_SECONDS + largest / _MIN_RATE
+        # -timeout gilt in der Engine für den ganzen Durchgang und ist deshalb
+        # großzügig; ob es noch vorangeht, überwacht _run.
+        args = ["-timeout", f"{idle * (len(batch) + 1):.0f}s", *args]
+        args += [str(files[index]) for index in batch]
+
+        before = progress.sent
+        errors: list[str] = []
 
         def handle(line: str) -> None:
-            match = sent_re.match(line.strip())
+            match = _SENT_RE.match(line.strip())
             if match:
-                progress.sent += 1
+                progress.indices.append(batch[progress.sent - before])
                 progress.ids.append(int(match.group(1)))
+                progress.sent += 1
                 progress.current = ""
-            elif line.startswith("unframeo:"):
-                progress.current = line
+            else:
+                # Ohne den Dateinamen, der sonst die Übersetzung stören könnte.
+                errors.append(re.sub(r"^unframeo: sending .*: frameo: ", "unframeo: ", line))
+                if line.startswith("unframeo:"):
+                    progress.current = line
             if on_line:
                 on_line(line)
 
-        code, lines = self._run(args, timeout=31 * 60, on_line=handle)
+        code, _lines = self._run(args, timeout=idle, restart_timeout=True, on_line=handle)
         if code != 0:
-            raise EngineError(translate("\n".join(lines)), raw="\n".join(lines))
-        return progress
+            raw = "\n".join(errors)
+            raise EngineError(translate(raw), raw=raw)
+        if progress.sent - before < len(batch):
+            raise EngineError("Die Übertragungs-Engine hat nicht alle Fotos bestätigt.")
+
+
+_SENT_RE = re.compile(r"^Sent .+ as (\d+)\.$")
+
+
+def _send_problem(path: Path) -> str:
+    """Warum die Engine diese Datei nicht senden kann (leer = alles gut)."""
+    problem = file_problem(path)
+    if not problem and Path(path).stat().st_size > _MAX_BYTES:
+        problem = "Datei ist zu groß (über 2 GB)"
+    return problem
+
+
+def _is_refusal(raw: str) -> bool:
+    """Hat der Rahmen nur dieses eine Foto abgelehnt? Eine fehlende
+    Berechtigung betrifft dagegen alle."""
+    return "refused the photo" in raw and not (
+        "not authorised" in raw or "may not do that" in raw
+    )

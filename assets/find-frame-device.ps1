@@ -1,5 +1,8 @@
-# Sucht am PC angeschlossene Geräte (MTP), die einen DCIM-Ordner anbieten.
+﻿# Sucht am PC angeschlossene Geräte (MTP), die einen DCIM-Ordner anbieten.
 # Ausgabe: JSON-Array mit { name, devicePath, dcimPath }.
+#
+# MTP-Geräte zeigen zuerst ihre Speicher ("Interner Speicher", "SD-Karte");
+# DCIM liegt eine Ebene darunter. Je gefundenem DCIM-Ordner ein Eintrag.
 #
 # Der Frameo-Rahmen erscheint unter "Dieser PC", sobald am Rahmen
 # Einstellungen -> Fotos verwalten -> "Von Computer übertragen" aktiv ist.
@@ -12,6 +15,14 @@ $root = $shell.NameSpace(17)   # "Dieser PC"
 if ($null -eq $root) { '[]'; exit 0 }
 
 $devices = New-Object System.Collections.ArrayList
+
+function Find-Dcim($items, [string]$label) {
+    foreach ($entry in $items) {
+        if ($entry.IsFolder -and $entry.Name -ieq 'DCIM') {
+            return @{ name = $label; dcimPath = $entry.Path }
+        }
+    }
+}
 
 foreach ($item in $root.Items()) {
     try {
@@ -27,24 +38,27 @@ foreach ($item in $root.Items()) {
         $namespace = $shell.NameSpace($devicePath)
         if ($null -eq $namespace) { continue }
 
-        $dcimPath = $null
         $children = @($namespace.Items())
-        foreach ($child in $children) {
-            if ($child.IsFolder -and $child.Name -ieq 'DCIM') {
-                $dcimPath = $child.Path
-                break
+        $found = @(Find-Dcim $children $item.Name)
+        if ($found.Count -eq 0) {
+            foreach ($child in $children) {
+                if (-not $child.IsFolder) { continue }
+                $found += @(Find-Dcim @($child.GetFolder.Items()) "$($item.Name) – $($child.Name)")
             }
         }
+        if ($found.Count -eq 0) { $found = @(@{ name = $item.Name; dcimPath = $null }) }
 
         # Nur echte Wechselmedien mit DCIM sind interessante Kandidaten;
         # Telefone werden mit aufgeführt, falls dort ebenfalls DCIM liegt.
-        $entry = [ordered]@{
-            name       = $item.Name
-            devicePath = $devicePath
-            dcimPath   = $dcimPath
-            childCount = $children.Count
+        foreach ($hit in $found) {
+            $entry = [ordered]@{
+                name       = $hit.name
+                devicePath = $devicePath
+                dcimPath   = $hit.dcimPath
+                childCount = $children.Count
+            }
+            [void]$devices.Add($entry)
         }
-        [void]$devices.Add($entry)
     }
     catch { }
 }

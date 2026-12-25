@@ -2,6 +2,12 @@
 // ohne echten Bilderrahmen getestet werden kann.
 //
 //	go build -o tests/bin/fake-engine.exe ./tests/fake_engine
+//
+// Besonderes Verhalten für Tests:
+//   - FAKE_ENGINE_DELAY_MS: Dauer je gesendetem Foto (Vorgabe 80)
+//   - Dateiname enthält "abgelehnt": der Rahmen lehnt das Foto ab
+//   - Dateiname enthält "getrennt":  die Verbindung reißt bei diesem Foto ab
+//   - Dateiname enthält "haengt":    das Foto wird nie bestätigt
 package main
 
 import (
@@ -9,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,6 +28,8 @@ type config struct {
 func main() {
 	args := os.Args[1:]
 	configPath := ""
+	frame := "Wohnzimmer"
+	timeout := 15 * time.Minute
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -34,6 +43,7 @@ func main() {
 			continue
 		}
 		if a == "-frame" && i+1 < len(args) {
+			frame = args[i+1]
 			i++
 			continue
 		}
@@ -42,6 +52,10 @@ func main() {
 			continue
 		}
 		if a == "-timeout" && i+1 < len(args) {
+			var err error
+			if timeout, err = time.ParseDuration(args[i+1]); err != nil {
+				fail("run \"unframeo\" with no arguments for usage")
+			}
 			i++
 			continue
 		}
@@ -63,11 +77,15 @@ func main() {
 		fmt.Printf("  %-12s %s  paired %s\n", "Küche", "0xdef456", "2026-10-01")
 	case "info":
 		loadOrFail(configPath, false)
-		fmt.Println("Wohnzimmer")
+		screen := "1280 by 800"
+		if frame == "Küche" {
+			screen = "1920 by 1200"
+		}
+		fmt.Println(frame)
 		fmt.Println("  Reached     over local")
-		fmt.Println("  Name        Wohnzimmer")
+		fmt.Printf("  Name        %s\n", frame)
 		fmt.Println("  Placement   Regal")
-		fmt.Println("  Screen      1280 by 800")
+		fmt.Printf("  Screen      %s\n", screen)
 		fmt.Println("  May view    true")
 		fmt.Println("  May manage  false")
 	case "discover":
@@ -84,8 +102,12 @@ func main() {
 			os.Exit(1)
 		}
 		os.MkdirAll(filepath.Dir(configPath), 0o755)
-		blob, _ := json.Marshal(config{Name: "Windows-PC", Frame: "Wohnzimmer"})
-		os.WriteFile(configPath, blob, 0o600)
+		// Wie die echte Engine: der Absendername bleibt bei weiteren Kopplungen.
+		cfg := load(configPath)
+		if cfg.Name == "" {
+			cfg.Name = "nutzer@pc"
+		}
+		save(configPath, config{Name: cfg.Name, Frame: "Wohnzimmer"})
 		fmt.Println("Paired with Wohnzimmer.")
 		fmt.Printf("Its address is 0xabc123, saved in %s.\n", configPath)
 	case "send":
@@ -94,17 +116,47 @@ func main() {
 			fmt.Fprintln(os.Stderr, "unframeo: usage: unframeo send <file|url>...")
 			os.Exit(1)
 		}
-		for i, path := range cmdArgs {
-			if _, err := os.Stat(path); err != nil {
-				fmt.Fprintf(os.Stderr, "unframeo: sending %s: file not found\n", filepath.Base(path))
-				os.Exit(1)
+		// Erst alle Dateien prüfen, dann verbinden.
+		for _, path := range cmdArgs {
+			st, err := os.Stat(path)
+			if err != nil {
+				fail(err.Error())
 			}
-			time.Sleep(80 * time.Millisecond)
-			fmt.Printf("Sent %s to Wohnzimmer as %d.\n", filepath.Base(path), 1000+i)
+			if st.Size() == 0 {
+				fail(path + " is empty")
+			}
+		}
+		delay := 80
+		if ms, err := strconv.Atoi(os.Getenv("FAKE_ENGINE_DELAY_MS")); err == nil {
+			delay = ms
+		}
+		deadline := time.Now().Add(timeout)
+		for i, path := range cmdArgs {
+			time.Sleep(time.Duration(delay) * time.Millisecond)
+			name := filepath.Base(path)
+			switch {
+			case strings.Contains(name, "abgelehnt"):
+				fail("sending " + path + ": frameo: the frame refused the photo: the frame reported a failure without saying what")
+			case strings.Contains(name, "getrennt"):
+				fail("sending " + path + ": frameo: send MediaDataSegment: sdg: connection closed")
+			case strings.Contains(name, "haengt"):
+				time.Sleep(time.Until(deadline))
+			}
+			if time.Now().After(deadline) {
+				fail("sending " + path + ": frameo: waiting for the photo to be accepted: context deadline exceeded")
+			}
+			fmt.Printf("Sent %s to %s as %d.\n", path, frame, 1000+i)
 		}
 	case "name":
 		loadOrFail(configPath, false)
-		fmt.Println("Windows-PC")
+		cfg := load(configPath)
+		if len(cmdArgs) == 0 {
+			fmt.Println(cfg.Name)
+			return
+		}
+		cfg.Name = cmdArgs[0]
+		save(configPath, cfg)
+		fmt.Printf("This client is now %q to every frame, saved in %s.\n", cfg.Name, configPath)
 	case "forget":
 		loadOrFail(configPath, false)
 		os.Remove(configPath)
@@ -113,6 +165,24 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unframeo: unknown command %q\n", cmd)
 		os.Exit(1)
 	}
+}
+
+func fail(message string) {
+	fmt.Fprintln(os.Stderr, "unframeo: "+message)
+	os.Exit(1)
+}
+
+func load(path string) config {
+	var cfg config
+	if blob, err := os.ReadFile(path); err == nil {
+		json.Unmarshal(blob, &cfg)
+	}
+	return cfg
+}
+
+func save(path string, cfg config) {
+	blob, _ := json.Marshal(cfg)
+	os.WriteFile(path, blob, 0o600)
 }
 
 func loadOrFail(path string, allowMissing bool) {

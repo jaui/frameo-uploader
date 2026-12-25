@@ -1,10 +1,13 @@
 """Tests für das Sende-Protokoll (Datei- und Bild-Hash)."""
 
+import json
 import random
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -93,6 +96,70 @@ class SentHistoryTests(unittest.TestCase):
         wieder = SentHistory(self.file)
         self.assertEqual(wieder.count("rahmen"), 1)
         self.assertTrue(wieder.find("rahmen", Fingerprint(fp.sha)).exact)
+
+    def test_zwei_fenster_verlieren_nichts(self) -> None:
+        eins = SentHistory(self.file)
+        zwei = SentHistory(self.file)
+        for i in range(100):
+            eins.mark_sent("rahmen", Fingerprint(f"a{i}"), f"a{i}.jpg")
+        eins.save()
+        zwei.mark_sent("rahmen", Fingerprint("b"), "b.jpg")
+        zwei.save()
+
+        self.assertEqual(SentHistory(self.file).count("rahmen"), 101)
+        self.assertEqual(zwei.count("rahmen"), 101)
+        self.assertEqual(eins.count("rahmen"), 100)
+        self.assertTrue(eins.reload())
+        self.assertEqual(eins.count("rahmen"), 101)
+
+    def test_gleichzeitiges_speichern(self) -> None:
+        def schreiben(nummer: int) -> None:
+            history = SentHistory(self.file)
+            for i in range(5):
+                history.mark_sent("rahmen", Fingerprint(f"{nummer}-{i}"), "x.jpg")
+                history.save()
+
+        threads = [threading.Thread(target=schreiben, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(SentHistory(self.file).count("rahmen"), 20)
+
+    def test_beschaedigte_datei_wird_aufgehoben(self) -> None:
+        kaputt = '{"version": 1, "frames": {"rahmen": {"abc'
+        self.file.write_text(kaputt, encoding="utf-8")
+        history = SentHistory(self.file)
+        self.assertFalse(history.reload())
+        history.mark_sent("rahmen", Fingerprint("neu"), "neu.jpg")
+        history.save()
+
+        self.assertEqual(SentHistory(self.file).count("rahmen"), 1)
+        sicherung = list(self.dir.glob("sent.defekt-*.json"))
+        self.assertEqual([p.read_text(encoding="utf-8") for p in sicherung], [kaputt])
+
+    def test_nicht_lesbare_datei_wird_nicht_ueberschrieben(self) -> None:
+        # Vorübergehend gesperrt (z. B. durch eine Datensicherung).
+        alt = SentHistory(self.file)
+        alt.mark_sent("rahmen", Fingerprint("alt"), "alt.jpg")
+        alt.save()
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("gesperrt")):
+            history = SentHistory(self.file)
+            history.mark_sent("rahmen", Fingerprint("neu"), "neu.jpg")
+            history.save()
+        self.assertEqual(SentHistory(self.file).count("rahmen"), 1)
+        history.save()  # wieder lesbar: beides ist da
+        self.assertEqual(SentHistory(self.file).count("rahmen"), 2)
+
+    def test_datei_im_bisherigen_format(self) -> None:
+        self.file.write_text(json.dumps({
+            "version": 1,
+            "frames": {"0xabc": {"sha1": {"name": "a.jpg", "sent": "2026-11-12T10:00:00", "p": 5, "id": 7}}},
+            "digests": {"c:\\a.jpg": [10, 20, "sha1", 5]},
+        }), encoding="utf-8")
+        history = SentHistory(self.file)
+        self.assertEqual(history.find("0xabc", Fingerprint("sha1")).name, "a.jpg")
+        self.assertFalse(history.find("0xabc", Fingerprint("andere", 5)).exact)
 
     def test_cache_erkennt_geaenderte_datei(self) -> None:
         history = SentHistory(self.file)

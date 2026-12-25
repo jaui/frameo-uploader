@@ -17,6 +17,10 @@ gesendet wurde, und zwar mit zwei Fingerabdrücken je Datei:
 Gespeichert wird in ``%APPDATA%\\frameo-uploader\\sent.json``. Damit große
 Ordner beim Abgleich nicht jedes Mal komplett gelesen werden müssen, werden die
 Fingerabdrücke nach Pfad, Größe und Änderungszeit zwischengespeichert.
+
+Mehrere Fenster dürfen dieselbe Datei benutzen: vor dem Schreiben wird sie unter
+einer Sperre (``sent.lock``) neu gelesen und zusammengeführt. Eine beschädigte
+Datei wird nicht überschrieben, sondern als ``sent.defekt-….json`` aufgehoben.
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ import hashlib
 import json
 import os
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +42,11 @@ try:
 except ImportError:  # pragma: no cover - Pillow ist Pflicht
     Image = None
     ImageOps = None
+
+try:
+    import msvcrt
+except ImportError:  # nicht Windows
+    msvcrt = None
 
 _VERSION = 1
 _CHUNK = 1024 * 1024
@@ -96,6 +107,31 @@ class Match:
     name: str            # Name der damals gesendeten Datei
 
 
+@contextmanager
+def _file_lock(path: Path, timeout: float = 5.0):
+    """Sperre zwischen mehreren Programmfenstern. Windows gibt sie auch nach
+    einem Absturz wieder frei. OSError, wenn sie nicht zu bekommen ist."""
+    with open(path, "ab") as handle:
+        if msvcrt is None:
+            yield
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 class SentHistory:
     """Threadsicheres Sende-Protokoll pro Rahmen."""
 
@@ -105,19 +141,38 @@ class SentHistory:
         self._frames: dict[str, dict[str, dict]] = {}
         self._cache: dict[str, list] = {}
         self._dirty = False
+        self.reload()
+
+    # -- Datei ---------------------------------------------------------
+
+    def _merge_file(self) -> None:
+        """Ergänzt den Stand im Speicher um die Einträge der Datei (eigene
+        Einträge gehen vor). ValueError, wenn die Datei beschädigt ist."""
         try:
             stored = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            stored = None
-        if isinstance(stored, dict) and stored.get("version") == _VERSION:
-            frames = stored.get("frames")
-            cache = stored.get("digests")
+        except FileNotFoundError:
+            return
+        if not isinstance(stored, dict) or stored.get("version") != _VERSION:
+            raise ValueError("unbekanntes Format")
+        frames = stored.get("frames")
+        cache = stored.get("digests")
+        with self._lock:
             if isinstance(frames, dict):
-                self._frames = {k: v for k, v in frames.items() if isinstance(v, dict)}
+                for key, entries in frames.items():
+                    if isinstance(entries, dict):
+                        self._frames[key] = {**entries, **self._frames.get(key, {})}
             if isinstance(cache, dict):
-                self._cache = {
-                    k: v for k, v in cache.items() if isinstance(v, list) and len(v) == 4
-                }
+                valid = {k: v for k, v in cache.items() if isinstance(v, list) and len(v) == 4}
+                self._cache = {**valid, **self._cache}
+
+    def reload(self) -> bool:
+        """Übernimmt, was inzwischen in der Datei steht (z. B. aus einem zweiten
+        Fenster). False, wenn sie nicht lesbar ist."""
+        try:
+            self._merge_file()
+        except (OSError, ValueError):
+            return False
+        return True
 
     # -- Fingerabdrücke ------------------------------------------------
 
@@ -170,17 +225,25 @@ class SentHistory:
             self._dirty = True
 
     def save(self) -> None:
-        """Schreibt das Protokoll (atomar über eine temporäre Datei)."""
+        """Schreibt das Protokoll (atomar über eine temporäre Datei). Was andere
+        Fenster inzwischen gespeichert haben, bleibt erhalten."""
         with self._lock:
             if not self._dirty:
                 return
-            data = {"version": _VERSION, "frames": self._frames, "digests": self._cache}
-            text = json.dumps(data, indent=1, ensure_ascii=False)
-            self._dirty = False
         tmp = self.path.with_suffix(".tmp")
         try:
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, self.path)
+            with _file_lock(self.path.with_suffix(".lock")):
+                try:
+                    self._merge_file()
+                except ValueError:  # beschädigt: aufheben statt überschreiben
+                    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    os.replace(self.path, self.path.with_name(f"{self.path.stem}.defekt-{stamp}.json"))
+                with self._lock:
+                    data = {"version": _VERSION, "frames": self._frames, "digests": self._cache}
+                    text = json.dumps(data, indent=1, ensure_ascii=False)
+                    self._dirty = False
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, self.path)
         except OSError:
             with self._lock:
                 self._dirty = True

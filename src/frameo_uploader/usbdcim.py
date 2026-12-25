@@ -23,6 +23,10 @@ from .paths import asset_path
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
+# Vorsichtig angenommene Geschwindigkeit am Kabel (Bytes je Sekunde). Danach
+# richtet sich nur, wie lange höchstens auf eine Datei gewartet wird.
+_MIN_RATE = 1_000_000
+
 
 def _powershell() -> str | None:
     exe = shutil.which("powershell.exe") or shutil.which("powershell")
@@ -74,14 +78,20 @@ def _run_script(script: str, args: list[str], timeout: float = 60.0) -> tuple[in
         str(path),
         *args,
     ]
-    completed = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        timeout=timeout,
-        creationflags=CREATE_NO_WINDOW,
-    )
+    try:
+        completed = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "Zeitüberschreitung: Das Gerät hat nicht rechtzeitig geantwortet. "
+            "Bitte Kabel und Rahmen prüfen und im Explorer nachsehen, was angekommen ist."
+        ) from exc
     return completed.returncode, _decode(completed.stdout).strip()
 
 
@@ -118,6 +128,15 @@ def find_devices() -> list[UsbDevice]:
     return devices
 
 
+def _wait_times(sizes: list[int]) -> tuple[int, int]:
+    """Wartezeiten in Sekunden: höchstens ohne Fortschritt / für den ganzen Lauf.
+
+    Beide richten sich nach der Datenmenge: vom Kopieren eines großen Videos ist
+    zwischendurch nicht unbedingt etwas zu sehen."""
+    idle = 180 + max(sizes) // _MIN_RATE
+    return idle, idle + 15 * len(sizes) + sum(sizes) // _MIN_RATE
+
+
 def copy_files(dcim_path: str, files: list[Path], on_line=None) -> list[Path]:
     """Kopiert Dateien in den DCIM-Ordner und gibt die bestätigten zurück.
 
@@ -135,9 +154,12 @@ def copy_files(dcim_path: str, files: list[Path], on_line=None) -> list[Path]:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("\n".join(str(f) for f in files))
-        wait = max(180, 15 * len(files))
-        args = ["-DcimPath", dcim_path, "-ListFile", str(list_file), "-WaitSeconds", str(wait)]
-        code, output = _run_script("copy-to-dcim.ps1", args, timeout=wait + 120)
+        idle, total = _wait_times([f.stat().st_size if f.is_file() else 0 for f in files])
+        args = [
+            "-DcimPath", dcim_path, "-ListFile", str(list_file),
+            "-WaitSeconds", str(idle), "-MaxSeconds", str(total),
+        ]
+        code, output = _run_script("copy-to-dcim.ps1", args, timeout=total + 120)
     finally:
         try:
             list_file.unlink()
