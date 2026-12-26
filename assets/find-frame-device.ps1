@@ -42,8 +42,13 @@ foreach ($item in $root.Items()) {
         $found = @(Find-Dcim $children $item.Name)
         if ($found.Count -eq 0) {
             foreach ($child in $children) {
-                if (-not $child.IsFolder) { continue }
-                $found += @(Find-Dcim @($child.GetFolder.Items()) "$($item.Name) – $($child.Name)")
+                # Ein nicht lesbarer Speicher (leerer SD-Schacht) darf die
+                # übrigen nicht verdecken.
+                try {
+                    if (-not $child.IsFolder) { continue }
+                    $found += @(Find-Dcim @($child.GetFolder.Items()) "$($item.Name) – $($child.Name)")
+                }
+                catch { }
             }
         }
         if ($found.Count -eq 0) { $found = @(@{ name = $item.Name; dcimPath = $null }) }

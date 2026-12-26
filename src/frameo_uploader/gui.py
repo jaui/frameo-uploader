@@ -25,7 +25,7 @@ from .imageprep import (
     is_supported,
     is_video,
 )
-from .paths import asset_path, data_dir, default_config
+from .paths import asset_path, data_dir, default_config, license_files
 
 try:  # optional: Drag & Drop aus dem Explorer
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -53,6 +53,21 @@ COLOR_WARN_BORDER = "#fdba74"
 FONT = "Segoe UI"
 
 
+_HISTORY_WARNING = (
+    "Hinweis: Das Sende-Protokoll (sent.json) ließ sich gerade nicht speichern. Das Programm "
+    "versucht es beim nächsten Senden und beim Beenden erneut. Gelingt es nicht, bietet "
+    "„Ordner abgleichen“ nach einem Neustart schon übertragene Fotos wieder als neu an."
+)
+
+
+def _bullets(lines: list[str]) -> str:
+    """Aufzählung für einen Dialog, höchstens acht Zeilen."""
+    text = "\n".join(f"• {line}" for line in lines[:8])
+    if len(lines) > 8:
+        text += f"\n… und {len(lines) - 8} weitere (siehe Protokoll)"
+    return text
+
+
 def _one_line(text: str) -> str:
     """Mehrzeilige Meldung für eine einzeilige Anzeige."""
     return " ".join(line.strip() for line in text.splitlines() if line.strip())
@@ -61,6 +76,15 @@ def _one_line(text: str) -> str:
 # --------------------------------------------------------------------------
 # Einstellungen
 # --------------------------------------------------------------------------
+
+
+# Grenzen für eine eigene Bildgröße (0 = automatisch).
+_MIN_SIDE, _MAX_SIDE = 480, 5120
+
+
+def _side(value: int) -> int:
+    """Bildgröße in den erlaubten Grenzen; 0 oder weniger heißt automatisch."""
+    return min(max(value, _MIN_SIDE), _MAX_SIDE) if value > 0 else 0
 
 
 class Settings:
@@ -73,17 +97,34 @@ class Settings:
         "caption": "",
         "last_dir": "",
         "net": "auto",
+        "format": 2,            # fehlt in Dateien bisheriger Fassungen
     }
 
     def __init__(self) -> None:
         self.path = data_dir() / "settings.json"
         self.values = dict(self.DEFAULTS)
+        self.side_reset = False  # Altwert 1280 wurde auf automatisch gestellt
         try:
             stored = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(stored, dict):
-                self.values.update({k: v for k, v in stored.items() if k in self.DEFAULTS})
         except (OSError, ValueError):
-            pass
+            return
+        if not isinstance(stored, dict):
+            return
+        for key, default in self.DEFAULTS.items():
+            value = stored.get(key)
+            if type(default) is int and type(value) is float and value.is_integer():
+                value = int(value)
+            if type(value) is type(default):  # sonst gilt die Vorgabe
+                self.values[key] = value
+        self.values["max_side"] = _side(self.values["max_side"])
+        if not 1 <= self.values["quality"] <= 100:
+            self.values["quality"] = self.DEFAULTS["quality"]
+        if "format" not in stored and self.values["max_side"] == 1280:
+            # Eine frühere Fassung speicherte die Größe eines 1280er-Rahmens
+            # ungefragt als eigene Einstellung. Nur dieses eine Mal zurücksetzen.
+            self.values["max_side"] = 0
+            self.side_reset = True
+        self.values["format"] = self.DEFAULTS["format"]
 
     def __getitem__(self, key):
         return self.values.get(key, self.DEFAULTS.get(key))
@@ -93,9 +134,8 @@ class Settings:
 
     def save(self) -> None:
         try:
-            self.path.write_text(
-                json.dumps(self.values, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+            # Nur ASCII: ein Ordnername mit halbem Emoji ist kein gültiges UTF-8.
+            self.path.write_text(json.dumps(self.values, indent=2), encoding="utf-8")
         except OSError:
             pass
 
@@ -123,6 +163,8 @@ class App(_BaseWindow):
         # Entfernen, USB-Kopie). Währenddessen startet nichts anderes.
         self.busy = False
         self._workers: list[threading.Thread] = []
+        # Per USB kopiert, aber nicht bestätigt: (DCIM-Ordner, Datei).
+        self._usb_unsure: set[tuple[str, Path]] = set()
         self._cancel_event = threading.Event()
         self._busy_widgets: list = []
 
@@ -287,7 +329,7 @@ class App(_BaseWindow):
         )
         self.max_side_var = tk.StringVar()
         self.max_side_spin = ttk.Spinbox(
-            options, from_=480, to=5120, increment=80, width=7,
+            options, from_=_MIN_SIDE, to=_MAX_SIDE, increment=80, width=7,
             textvariable=self.max_side_var, command=self._on_max_side,
         )
         self.max_side_spin.grid(row=0, column=2, sticky="w")
@@ -498,6 +540,10 @@ class App(_BaseWindow):
         ttk.Button(actions, text="DCIM im Explorer öffnen", command=self._usb_open).pack(
             side="left", padx=(8, 0)
         )
+        self.usb_cancel_btn = ttk.Button(
+            actions, text="Abbrechen", command=self._cancel, state="disabled"
+        )
+        self.usb_cancel_btn.pack(side="left", padx=(8, 0))
 
         self.usb_log = ScrolledText(
             dev_box, height=8, font=("Consolas", 9), relief="solid", borderwidth=1,
@@ -533,7 +579,8 @@ class App(_BaseWindow):
             f"kann wie dieser PC Fotos senden. Sie liegt unter:\n{default_config()}\n\n"
             "Lizenzhinweise\n"
             "Die Engine „unframeo“ steht unter GPL-3.0-or-later und basiert auf der "
-            "C-Bibliothek opensdg. Quellen und Lizenztext siehe Projektseite.\n\n"
+            "C-Bibliothek opensdg. Auch dieses Programm steht unter GPL-3.0-or-later. "
+            "Lizenztexte, Hinweise und die Herkunft der Quellen zeigt „Lizenztexte“.\n\n"
             "Dieses Programm ist nicht mit Frameo ApS oder Trifork verbunden.\n",
         )
         text.configure(state="disabled")
@@ -547,6 +594,23 @@ class App(_BaseWindow):
             links, text="Frameo-Hilfe: USB-Übertragung",
             command=lambda: webbrowser.open("https://support.frameo.com/hc/en-us/articles/12109654353170"),
         ).pack(side="left", padx=(8, 0))
+        ttk.Button(links, text="Lizenztexte", command=self._show_licenses).pack(side="left", padx=(8, 0))
+
+    def _show_licenses(self) -> None:
+        """Zeigt die mitgelieferten Lizenzen (in der EXE liegen sie nur im Archiv)."""
+        window = tk.Toplevel(self)
+        window.title("Lizenztexte")
+        window.geometry("760x600")
+        book = ttk.Notebook(window)
+        book.pack(fill="both", expand=True, padx=8, pady=8)
+        for title, path in license_files():
+            view = ScrolledText(book, font=("Consolas", 9), wrap="word")
+            try:
+                view.insert("1.0", path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                view.insert("1.0", f"Nicht lesbar: {path}\n{exc}")
+            view.configure(state="disabled")
+            book.add(view, text=title)
 
     # -- Zustand -------------------------------------------------------
 
@@ -561,6 +625,12 @@ class App(_BaseWindow):
         self._update_option_state()
         self._refresh_files_summary()
         self.config_label.configure(text=str(default_config()))
+        if self.settings.side_reset:
+            self._log(
+                "Die gespeicherte Bildgröße 1280 wurde einmalig auf automatisch gestellt: eine "
+                "frühere Fassung hatte sie ungefragt eingetragen. War 1280 gewollt, bitte im "
+                "Feld „max. lange Kante“ noch einmal eintragen."
+            )
 
     def _show_tab(self, index: int) -> None:
         self.notebook.select(index)
@@ -670,7 +740,8 @@ class App(_BaseWindow):
             self.usb_copy_btn.configure(state="disabled")
         else:
             self.usb_copy_btn.configure(state="normal" if self._current_device() else "disabled")
-        self.cancel_btn.configure(state="normal" if busy and cancellable else "disabled")
+        for button in (self.cancel_btn, self.usb_cancel_btn):
+            button.configure(state="normal" if busy and cancellable else "disabled")
 
     # -- Start ---------------------------------------------------------
 
@@ -742,9 +813,8 @@ class App(_BaseWindow):
                 desired = next((f.name for f in frames if f.default), names[0])
             if desired != self.frame_var.get():
                 self.frame_var.set(desired)
-                self._on_max_side()
                 self.frame_info = None  # gehörte zum bisherigen Rahmen
-                self._show_max_side()
+                self._refresh_max_side()
             if not self.busy:
                 self._test_connection()
         else:
@@ -804,9 +874,8 @@ class App(_BaseWindow):
     def _info_loaded(self, frame: str, info: eng.FrameInfo) -> None:
         if frame != self._selected_frame():
             return  # späte Antwort eines nicht mehr gewählten Rahmens
-        self._on_max_side()  # Getipptes nicht verlieren
         self.frame_info = info
-        self._show_max_side()
+        self._refresh_max_side()
         label = info.name or info.label or "Rahmen"
         bits = [label, info.screen]
         if info.reached:
@@ -943,7 +1012,10 @@ class App(_BaseWindow):
                             if (other ^ fp.phash).bit_count() <= SIMILAR_BITS:
                                 twin = name
                                 break
-                    if twin is None:
+                    match = None
+                    if twin is None and not mark_all:
+                        match = self.history.find(key, fp)
+                    if twin is None and match is None:
                         # Nur mit übernommenen Bildern vergleichen: sonst reicht
                         # die Ähnlichkeit von einem übersprungenen zum nächsten.
                         seen_sha.add(fp.sha)
@@ -957,18 +1029,16 @@ class App(_BaseWindow):
                     elif mark_all:
                         present.append((fp, file.name))
                         known += 1
-                    else:
-                        match = self.history.find(key, fp)
-                        if match is not None:
-                            known += 1
-                            if not match.exact:
-                                self._post(
-                                    "log",
-                                    f"  ähnlich: {file.name} ≈ bereits gesendetes "
-                                    f"{match.name} (übersprungen)",
-                                )
-                        elif str(file).lower() not in listed:
-                            new.append(file)
+                    elif match is not None:
+                        known += 1
+                        if not match.exact:
+                            self._post(
+                                "log",
+                                f"  ähnlich: {file.name} ≈ bereits gesendetes "
+                                f"{match.name} (übersprungen)",
+                            )
+                    elif str(file).lower() not in listed:
+                        new.append(file)
                     if done % 10 == 0 or done == total:
                         self._post("progress", done)
                         self._post("status", f"Abgleich: {done} von {total} Dateien geprüft …")
@@ -980,7 +1050,8 @@ class App(_BaseWindow):
                 self._post("call", lambda: self._sync_done(None, 0, 0, 0, False))
                 return
             finally:
-                self.history.save()
+                if not self.history.save():
+                    self._post("log", _HISTORY_WARNING)
             result = (new, known, duplicates, failed, mark_all)
             self._post("call", lambda: self._sync_done(*result))
 
@@ -1094,13 +1165,19 @@ class App(_BaseWindow):
         """Übernimmt eine Eingabe im Größenfeld. 0 (oder leer) heißt automatisch:
         die Größe folgt dem Bildschirm des gewählten Rahmens."""
         text = self.max_side_var.get().strip()
-        if text == self._max_side_shown:
-            return  # steht noch da, was das Programm eingetragen hat
-        try:
-            self.settings["max_side"] = max(0, int(float(text or 0)))
-        except (ValueError, OverflowError):
-            pass  # keine Zahl: bisherigen Wert wieder anzeigen
+        if text != self._max_side_shown:  # sonst hat es das Programm eingetragen
+            try:
+                self.settings["max_side"] = _side(int(float(text or 0)))
+            except (ValueError, OverflowError):
+                pass  # keine Zahl: bisherigen Wert wieder anzeigen
         self._show_max_side()
+
+    def _refresh_max_side(self) -> None:
+        """Zeigt nach einer Antwort des Rahmens die passende Größe. Steht der
+        Cursor im Feld, bleibt es unberührt: eine halb getippte Zahl darf weder
+        übernommen noch ergänzt werden. Das Verlassen des Felds holt es nach."""
+        if str(self.tk.call("focus")) != str(self.max_side_spin):
+            self._on_max_side()
 
     def _show_max_side(self) -> None:
         value = int(self.settings["max_side"] or 0) or self._frame_side()
@@ -1139,10 +1216,36 @@ class App(_BaseWindow):
                 items.append(item)
         return items
 
+    def _without_unsure(
+        self, items: list[Prepared], prints: dict, key: str, skipped: list[str]
+    ) -> list[Prepared]:
+        """(Worker) Fotos, bei denen die Übertragung zuletzt abriss, können schon
+        am Rahmen sein: nur nach Rückfrage noch einmal senden, und dann zuletzt –
+        liegt der Abriss am Foto selbst, kommen so wenigstens die übrigen an."""
+        unsure = [
+            item for item in items
+            if prints.get(item.source) is not None and self.history.is_unsure(key, prints[item.source])
+        ]
+        if not unsure:
+            return items
+        rest = [item for item in items if item not in unsure]
+        if self._ask(lambda: self._confirm_unsure([item.source.name for item in unsure])):
+            return rest + unsure
+        skipped += [f"{item.source.name}: evtl. schon auf dem Rahmen" for item in unsure]
+        return rest
+
+    def _confirm_unsure(self, names: list[str]) -> bool:
+        return messagebox.askyesno(
+            "Evtl. schon auf dem Rahmen",
+            f"Bei {len(names)} Datei(en) blieb zuletzt die Bestätigung aus, dass sie "
+            f"vollständig angekommen sind:\n\n{_bullets(names)}\n\n"
+            "Sie können trotzdem schon auf dem Rahmen sein – bitte dort nachsehen.\n"
+            "Noch einmal übertragen? „Nein“ lässt sie aus.",
+            icon="warning", default="no", parent=self,
+        )
+
     def _confirm_unclean(self, items: list[Prepared]) -> bool:
-        names = "\n".join(f"• {item.source.name}" for item in items[:8])
-        if len(items) > 8:
-            names += f"\n… und {len(items) - 8} weitere"
+        names = _bullets([item.source.name for item in items])
         return messagebox.askyesno(
             "Standort nicht entfernbar",
             f"{len(items)} Bild(er) ließen sich nicht verarbeiten:\n\n{names}\n\n"
@@ -1238,8 +1341,9 @@ class App(_BaseWindow):
                     files, max_side=max_side, quality=quality, stop=stop, on_item=on_item
                 )
                 items = self._sendable(prepared, skipped)
+                items = self._without_unsure(items, prints, history_key, skipped)
                 if not items:
-                    raise eng.EngineError("Keine der Dateien lässt sich senden.")
+                    raise eng.EngineError("Es wurde nichts gesendet.")
                 volume = sum(item.bytes_out for item in items)
                 self._post(
                     "log",
@@ -1289,15 +1393,25 @@ class App(_BaseWindow):
             finally:
                 if area is not None:
                     area.cleanup()
-                self.history.save()
             for index, reason in progress.failed:
                 skipped.append(f"{items[index].source.name}: {_one_line(reason)}")
+            unsure = [items[index].source for index in progress.unsure]
+            for source in unsure:
+                if prints.get(source) is not None:
+                    self.history.mark_unsure(history_key, prints[source], source.name)
             sent = [items[index].source for index in progress.indices]
-            self._post("call", lambda: self._finish_send(sent, skipped, error))
+            # Ob das Protokoll gespeichert werden kann, ändert nichts daran, was
+            # am Rahmen angekommen ist.
+            saved = self.history.save()
+            names = [source.name for source in unsure]
+            self._post("call", lambda: self._finish_send(sent, skipped, error, names, saved))
 
         self._background(work)
 
-    def _finish_send(self, sent: list[Path], skipped: list[str], error: str | None) -> None:
+    def _finish_send(
+        self, sent: list[Path], skipped: list[str], error: str | None,
+        unsure: list[str], saved: bool,
+    ) -> None:
         """Bestätigte Fotos verlassen die Liste: ein erneutes „Fotos senden“
         überträgt nur, was noch fehlt."""
         self._set_busy(False)
@@ -1307,20 +1421,27 @@ class App(_BaseWindow):
             self._refresh_files_summary()
         for line in skipped:
             self._log(f"  nicht gesendet: {line}")
+        for name in unsure:
+            self._log(f"  unsicher, evtl. schon auf dem Rahmen: {name}")
         details = ""
-        if skipped:
-            details = f"\n\n{len(skipped)} Datei(en) wurden nicht gesendet:\n" + "\n".join(
-                f"• {line}" for line in skipped[:8]
+        if unsure:
+            details += (
+                f"\n\nOffen ist, ob angekommen:\n{_bullets(unsure)}\n"
+                "Hier riss die Übertragung ab, bevor der Rahmen den Empfang bestätigt hat. "
+                "Beim nächsten Senden fragt das Programm nach und schickt zuerst die übrigen Fotos."
             )
-            if len(skipped) > 8:
-                details += "\n… weitere siehe Protokoll"
+        if skipped:
+            details += f"\n\n{len(skipped)} Datei(en) wurden nicht gesendet:\n{_bullets(skipped)}"
+        if not saved:
+            self._log(_HISTORY_WARNING)
+            details += "\n\n" + _HISTORY_WARNING
 
         count = len(sent)
         if error is None:
             self._post("status", f"Fertig: {count} Datei(en) gesendet.")
             self._post("footer", f"{count} Datei(en) erfolgreich übertragen.")
             self._log("✔ Übertragung abgeschlossen.")
-            show = messagebox.showwarning if skipped else messagebox.showinfo
+            show = messagebox.showwarning if details else messagebox.showinfo
             show(
                 "Gesendet",
                 f"{count} Datei(en) wurden an den Rahmen übertragen.\n\n"
@@ -1359,9 +1480,8 @@ class App(_BaseWindow):
             )
             return
         name = self.name_var.get().strip()
-        if self.frames and name == self._name_filled:
-            # Der Name gilt für alle Rahmen: nur ändern, wenn er geändert wurde.
-            name = ""
+        typed = name != self._name_filled
+        known = bool(self.frames)
 
         self._begin_exclusive()
         self._post("status", "Koppeln … der Rahmen muss eingeschaltet und online sein.")
@@ -1370,7 +1490,10 @@ class App(_BaseWindow):
 
         def work() -> None:
             try:
-                output = self.engine.pair(code, name)
+                # Der Name gilt für alle Rahmen: außer bei der ersten Kopplung
+                # nur ändern, wenn der Benutzer ihn geändert hat.
+                keep = not typed and (known or self._has_sender_name())
+                output = self.engine.pair(code, "" if keep else name)
             except eng.EngineError as exc:
                 self._post("call", lambda m=str(exc): self._pair_failed(m))
                 return
@@ -1379,6 +1502,17 @@ class App(_BaseWindow):
             self._post("call", self._pair_done)
 
         self._background(work)
+
+    def _has_sender_name(self) -> bool:
+        """(Worker) Gibt es schon Rahmen oder einen Absendernamen, obwohl die
+        Rahmenliste leer aussieht (noch nicht geladen, Fehler beim Laden)? Im
+        Zweifel ja – ein vorhandener Name darf nicht verloren gehen."""
+        if not self.engine.config.exists():
+            return False
+        try:
+            return bool(self.engine.client_name(saved_only=True) or self.engine.frames())
+        except eng.EngineError:
+            return True
 
     def _pair_done(self) -> None:
         self._set_busy(False)
@@ -1433,6 +1567,8 @@ class App(_BaseWindow):
         self._log("✖ Netzwerksuche: " + message)
 
     def _on_paired_select(self) -> None:
+        if self._refuse_if_busy():
+            return
         selection = self.paired_list.curselection()
         if not selection:
             return
@@ -1581,26 +1717,43 @@ class App(_BaseWindow):
             )
             return
 
+        target = device.dcim_path
         files = list(self.files)
+        unsure = [f for f in files if (target, f) in self._usb_unsure]
+        if unsure and not self._confirm_unsure([f.name for f in unsure]):
+            files = [f for f in files if f not in unsure]
+            if not files:
+                return
         quality = int(self.settings["quality"])
         max_side = self._target_side()
 
-        # Abbrechen wirkt während der Bildvorbereitung; der eigentliche
-        # Kopiervorgang über die Windows-Shell lässt sich nicht unterbrechen.
         self._begin_exclusive()
         self._usb_log_line(f"— Kopiere {len(files)} Datei(en) nach {device.name} —")
+        self.usb_hint.configure(text="Bilder werden vorbereitet …")
         stop = self._cancel_event.is_set
 
         def work() -> None:
             area = None
             skipped: list[str] = []
+            items: list[Prepared] = []
+            progress = usbdcim.CopyProgress()
+            copied: list[Path] | None = None
+            error = None
+
+            def on_line(line: str) -> None:
+                if line.startswith("WAIT\t"):
+                    seconds = line.split("\t")[-1]
+                    note = f" – seit {seconds} s kein Fortschritt" if int(seconds) >= 10 else ""
+                else:
+                    self._post("usb_log", "  " + line)
+                    note = ""
+                text = f"{len(progress.copied)} von {len(items)} Datei(en) bestätigt{note} …"
+                self._post("call", lambda: self.usb_hint.configure(text=text))
+
             try:
                 area = WorkArea()
                 prepared = area.prepare(files, max_side=max_side, quality=quality, stop=stop)
                 items = self._sendable(prepared, skipped)
-                self._post("call", lambda: self.cancel_btn.configure(state="disabled"))
-                for line in skipped:
-                    self._post("usb_log", f"  nicht kopiert: {line}")
                 for item in items:
                     self._post(
                         "usb_log",
@@ -1611,45 +1764,84 @@ class App(_BaseWindow):
                         self._post("usb_log", f"  → {item.path.name}")
 
                 copied = usbdcim.copy_files(
-                    device.dcim_path,
-                    [item.path for item in items],
-                    on_line=lambda line: self._post("usb_log", "  " + line),
+                    target, [item.path for item in items], on_line=on_line,
+                    stop=stop, progress=progress,
                 )
-                self._post("call", lambda: self._usb_done(len(prepared), len(copied)))
             except Cancelled:
-                self._post("call", lambda: self._usb_copy_failed("Abgebrochen."))
+                error = "Abgebrochen."
             except Exception as exc:
-                self._post("call", lambda m=str(exc): self._usb_copy_failed(m))
+                error = str(exc) or exc.__class__.__name__
             finally:
                 if area is not None:
                     area.cleanup()
+            if copied is None:  # vorzeitig beendet: es zählt, was schon bestätigt ist
+                copied = [items[index].path for index in progress.copied]
+            arrived = set(copied)
+            done = [item.source for item in items if item.path in arrived]
+            doubtful = [items[index].source for index in progress.unsure]
+            self._post("call", lambda: self._usb_done(target, len(files), done, doubtful, skipped, error))
 
         self._background(work)
 
-    def _usb_done(self, total: int, copied: int) -> None:
+    def _usb_done(
+        self, target: str, total: int, copied: list[Path], unsure: list[Path],
+        skipped: list[str], error: str | None,
+    ) -> None:
+        """Bestätigte Dateien verlassen die Liste: ein erneutes Kopieren
+        überträgt nur, was noch fehlt."""
         self._set_busy(False)
-        self._usb_log_line(f"✔ {copied} von {total} Datei(en) im DCIM-Ordner bestätigt.")
-        self.status.configure(text=f"USB: {copied}/{total} kopiert.")
-        if copied < total:
-            messagebox.showwarning(
-                "Teilweise kopiert",
-                f"{copied} von {total} Dateien wurden übernommen. Bitte im Explorer prüfen – "
-                "ggf. die restlichen Dateien manuell in den DCIM-Ordner ziehen.",
-                parent=self,
-            )
-        else:
-            messagebox.showinfo(
-                "Kopiert",
-                f"{copied} Datei(en) wurden in den DCIM-Ordner kopiert.\n\n"
-                "Der Rahmen importiert sie automatisch. Bitte das Kabel erst trennen, "
-                "wenn der Rahmen fertig ist.",
-                parent=self,
-            )
+        self._usb_unsure -= {(target, file) for file in copied}
+        self._usb_unsure |= {(target, file) for file in unsure}
+        if copied:
+            done = set(copied)
+            self.files[:] = [f for f in self.files if f not in done]
+            self._refresh_files_summary()
 
-    def _usb_copy_failed(self, message: str) -> None:
-        self._set_busy(False)
-        self._usb_log_line("✖ " + message)
-        messagebox.showerror("Kopieren fehlgeschlagen", message, parent=self)
+        for name in (file.name for file in unsure):
+            self._usb_log_line(f"  unsicher, evtl. schon auf dem Rahmen: {name}")
+        for line in skipped:
+            self._usb_log_line(f"  ausgelassen: {line}")
+        if error:
+            self._usb_log_line("✖ " + error)
+        summary = f"{len(copied)} von {total} Datei(en) im DCIM-Ordner bestätigt."
+        self._usb_log_line(("✔ " if len(copied) == total else "") + summary)
+        self.usb_hint.configure(text=summary)
+        self.status.configure(text=f"USB: {len(copied)}/{total} kopiert.")
+
+        parts = [error] if error else []
+        parts.append(
+            f"{len(copied)} Datei(en) wurden in den DCIM-Ordner kopiert"
+            + (" und aus der Liste genommen." if copied else ".")
+        )
+        if copied:
+            parts.append(
+                "Der Rahmen importiert sie automatisch. Bitte das Kabel erst trennen, "
+                "wenn der Rahmen fertig ist."
+            )
+        if unsure:
+            parts.append(
+                f"Unsicher, evtl. unvollständig:\n{_bullets([file.name for file in unsure])}\n"
+                "Diese Dateien können im DCIM-Ordner liegen, das Gerät hat aber nicht bestätigt, "
+                "dass sie vollständig sind. Bitte am Rahmen oder im Explorer nachsehen und "
+                "Unvollständiges dort löschen."
+            )
+        failed = total - len(copied) - len(unsure) - len(skipped)
+        if failed > 0:
+            # Kein Rat, von Hand zu kopieren: die Originale enthalten den Standort noch.
+            parts.append(
+                f"{failed} Datei(en) wurden nicht kopiert und stehen weiter in der Liste. "
+                "„Bilder in DCIM kopieren“ versucht es noch einmal."
+            )
+        if skipped:
+            parts.append(f"{len(skipped)} Datei(en) wurden ausgelassen:\n{_bullets(skipped)}")
+        text = "\n\n".join(parts)
+        if error and error != "Abgebrochen.":
+            messagebox.showerror("Kopieren fehlgeschlagen", text, parent=self)
+        elif len(copied) == total:
+            messagebox.showinfo("Kopiert", text, parent=self)
+        else:
+            title = "Abgebrochen" if error else "Teilweise kopiert"
+            messagebox.showwarning(title, text, parent=self)
 
     def _usb_open(self) -> None:
         device = self._current_device()

@@ -7,9 +7,15 @@
 #   -Modus langsam         Datei k ist sofort sichtbar, aber erst nach
 #                          (k + 1) * Sekunden vollständig
 #   -Modus stockt          Datei wird sichtbar, aber nie vollständig
+#   -Modus haengt          wie "stockt", die Quelle bleibt dabei geöffnet
+#   -Modus vorab           wie "haengt", das Gerät nennt schon die volle Größe
+#   -Modus unsichtbar      wie "haengt", im Ziel ist noch nichts zu sehen
+#   -Modus nichts          im Ziel kommt nichts an (Kabel gezogen)
+#   -OhneGroesse           Gerät nennt keine Dateigrößen
 #   -OhneEndung            Anzeigename ohne Dateiendung (Windows-Vorgabe)
 #   -OhneDateiname         Gerät kennt System.FileName nicht
-#   -Baum <datei.json>     Geräte unter "Dieser PC" für find-frame-device.ps1
+#   -Baum <datei.json>     Geräte unter "Dieser PC" für find-frame-device.ps1;
+#                          ein Knoten mit "defekt" lässt sich nicht öffnen
 
 param(
     [Parameter(Mandatory = $true)][string]$Skript,
@@ -17,16 +23,21 @@ param(
     [double]$Sekunden = 1,
     [switch]$OhneEndung,
     [switch]$OhneDateiname,
+    [switch]$OhneGroesse,
     [string]$Baum,
     [string]$DcimPath,
     [string]$ListFile,
     [int]$WaitSeconds = 180,
-    [int]$MaxSeconds = 0
+    [int]$MaxSeconds = 0,
+    [int]$SettleSeconds,
+    [string]$StagingDir,
+    [string]$StopFile
 )
 
 $global:Attrappe = @{
     Modus = $Modus; Sekunden = $Sekunden; OhneEndung = [bool]$OhneEndung
-    OhneDateiname = [bool]$OhneDateiname; Ziel = $DcimPath; Offen = @(); Start = $null
+    OhneDateiname = [bool]$OhneDateiname; OhneGroesse = [bool]$OhneGroesse
+    Ziel = $DcimPath; Offen = @(); Start = $null; Quellen = @()
 }
 
 function global:New-AttrappenObjekt([hashtable]$werte, [hashtable]$methoden) {
@@ -52,10 +63,13 @@ function global:Get-ZielOrdner {
             }
             foreach ($datei in Get-ChildItem -LiteralPath $a.Ziel -File) {
                 $anzeige = if ($a.OhneEndung) { $datei.BaseName } else { $datei.Name }
-                New-AttrappenObjekt @{ Name = $anzeige; Voll = $datei.Name; Size = $datei.Length; IsFolder = $false } @{
+                $groesse = if ($a.OhneGroesse) { 0 } else { $datei.Length }
+                New-AttrappenObjekt @{ Name = $anzeige; Voll = $datei.Name; Size = $groesse; IsFolder = $false } @{
                     ExtendedProperty = {
                         param($eigenschaft)
-                        if ($eigenschaft -eq 'System.Size') { return $this.Size }
+                        if ($eigenschaft -eq 'System.Size' -and -not $global:Attrappe.OhneGroesse) {
+                            return $this.Size
+                        }
                         if ($eigenschaft -eq 'System.FileName' -and -not $global:Attrappe.OhneDateiname) {
                             return $this.Voll
                         }
@@ -69,6 +83,14 @@ function global:Get-ZielOrdner {
             $a = $global:Attrappe
             $ziel = Join-Path $a.Ziel ([System.IO.Path]::GetFileName($quelle))
             if ($a.Modus -eq 'normal') { Copy-Item -LiteralPath $quelle -Destination $ziel -Force; return }
+            if ($a.Modus -eq 'nichts') { return }
+            if ($a.Modus -in 'haengt', 'vorab', 'unsichtbar') {
+                $a.Quellen += [System.IO.File]::Open($quelle, 'Open', 'Read', 'Read')
+                if ($a.Modus -eq 'unsichtbar') { return }
+                $laenge = if ($a.Modus -eq 'vorab') { (Get-Item -LiteralPath $quelle).Length } else { 1 }
+                [System.IO.File]::WriteAllBytes($ziel, (Microsoft.PowerShell.Utility\New-Object byte[] $laenge))
+                return
+            }
             if ($null -eq $a.Start) { $a.Start = Get-Date }
             [System.IO.File]::WriteAllBytes($ziel, [byte[]]@(1))
             $a.Offen += , @{ Quelle = $quelle; Ziel = $ziel }
@@ -80,8 +102,11 @@ function global:Get-ZielOrdner {
 function global:Get-Knoten($knoten) {
     New-AttrappenObjekt @{
         Name = $knoten.name; Path = $knoten.path; IsFolder = [bool]$knoten.folder; Kinder = @($knoten.children)
-        GetFolder = (New-AttrappenObjekt @{ Kinder = @($knoten.children) } @{
-            Items = { foreach ($kind in $this.Kinder) { if ($kind) { Get-Knoten $kind } } }
+        GetFolder = (New-AttrappenObjekt @{ Kinder = @($knoten.children); Defekt = [bool]$knoten.defekt } @{
+            Items = {
+                if ($this.Defekt) { throw 'Das Gerät ist nicht bereit.' }
+                foreach ($kind in $this.Kinder) { if ($kind) { Get-Knoten $kind } }
+            }
         })
     } @{}
 }
@@ -111,4 +136,10 @@ function global:New-Object {
 }
 
 if ($Baum) { & $Skript }
-else { & $Skript -DcimPath $DcimPath -ListFile $ListFile -WaitSeconds $WaitSeconds -MaxSeconds $MaxSeconds }
+else {
+    $weitere = @{}
+    foreach ($name in 'SettleSeconds', 'StagingDir', 'StopFile') {
+        if ($PSBoundParameters.ContainsKey($name)) { $weitere[$name] = $PSBoundParameters[$name] }
+    }
+    & $Skript -DcimPath $DcimPath -ListFile $ListFile -WaitSeconds $WaitSeconds -MaxSeconds $MaxSeconds @weitere
+}

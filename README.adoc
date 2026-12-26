@@ -137,14 +137,18 @@ muss.
 * *Bildunterschrift* gilt für alle Fotos eines Durchgangs und erscheint am
   Rahmen nur, wenn dort „Bildunterschrift anzeigen“ eingeschaltet ist. Einen
   Ort pro Foto kennt das Frameo-Protokoll nicht.
-* *Standort wird entfernt*: GPS-Daten, Fotograf, Urheber, Besitzer,
-  Seriennummern, Herstellerdaten (MakerNote), XMP, IPTC und Kommentare werden
-  vor dem Senden aus jeder Kopie entfernt – auch wenn ein JPEG nicht verkleinert
-  wird (dann verlustfrei, ohne Neukodierung). Ebenso entfällt alles, was hinter
-  dem eigentlichen Bild hängt (Video eines Bewegtfotos, Vorschaubilder,
-  HDR-Zusatzbild). Bilder, die sich nicht verarbeiten lassen (beschädigt, HEIC
-  ohne Zusatzmodul), gehen nur nach *Rückfrage* unverändert hinaus. Videos (nur
-  per USB-Kabel) werden nicht bereinigt.
+* *Standort und persönliche Angaben werden entfernt*: In jeder gesendeten Kopie
+  bleiben nur Kamera und Objektiv (ohne Seriennummern), Aufnahmedatum mit
+  Zeitzone, Belichtung, Ausrichtung und Angaben zur Darstellung (Farbprofil,
+  Auflösung). Alles andere entfällt, auch unbekannte Felder: GPS, Fotograf,
+  Urheber, Beschreibung, Titel, Stichwörter, Kommentare, Herstellerdaten
+  (MakerNote), XMP, IPTC, eingebettete Vorschaubilder und alles, was hinter dem
+  eigentlichen Bild hängt (Video eines Bewegtfotos, HDR-Zusatzbild). Das gilt für
+  alle Bildformate, und auch wenn ein JPEG nicht verkleinert wird (dann
+  verlustfrei, ohne Neukodierung). Was im Bild selbst zu sehen ist, im Dateinamen
+  oder in der Bildunterschrift steht, bleibt. Bilder, die sich nicht verarbeiten
+  lassen (beschädigt, HEIC ohne Zusatzmodul), gehen nur nach *Rückfrage*
+  unverändert hinaus. Videos (nur per USB-Kabel) werden nicht bereinigt.
 * *Nur Bilder und Videos*: andere Dateien (PDF, Programme …) werden beim
   Hinzufügen abgelehnt.
 * *Zuschneiden oder ganzes Bild* (Rand füllen vs. einpassen), optional mit
@@ -223,8 +227,11 @@ kann wie dieser PC Fotos senden. Sicher aufbewahren (siehe
 . Optionen:
    * *Für den Rahmen optimieren* – verkleinert auf die lange Kante des Rahmens
      (Feld wird nach dem Verbindungstest automatisch gefüllt; ohne bekannten
-     Rahmen gelten 1920 Pixel). Eine eigene Größe bleibt gespeichert, `0` stellt
-     wieder auf automatisch.
+     Rahmen gelten 1920 Pixel). Eine eigene Größe (480 bis 5120) bleibt
+     gespeichert, `0` stellt wieder auf automatisch. Eine von einer früheren
+     Fassung gespeicherte `1280` wird beim ersten Start einmalig auf automatisch
+     gestellt, weil sie dort ungefragt eingetragen wurde; das Protokoll weist
+     darauf hin.
    * *Ganzes Bild zeigen* – ohne Haken wird der Bildschirm gefüllt und an den
      Rändern beschnitten.
    * *Bildunterschrift* – gilt für alle Fotos dieses Durchgangs.
@@ -234,6 +241,11 @@ kann wie dieser PC Fotos senden. Sicher aufbewahren (siehe
 erneutes *Fotos senden* daher nur noch den Rest. Leere, unlesbare oder vom Rahmen
 abgelehnte Dateien bleiben stehen und werden mit Grund genannt; die übrigen gehen
 trotzdem hinaus.
+
+Reißt die Verbindung mitten in einem Foto ab (oder wird abgebrochen), ist offen, ob
+dieses eine Foto noch angekommen ist. Das Programm nennt es und fragt beim nächsten
+Senden, ob es noch einmal hinaus soll – am besten vorher am Rahmen nachsehen. Mit *Ja*
+kommt es zuletzt an die Reihe, damit es die übrigen nicht aufhält.
 
 TIP: Ein Rahmen im selben WLAN wird direkt erreicht und ist deutlich schneller
 als der Weg über das Relay.
@@ -282,9 +294,15 @@ Nur für Modelle, die den offiziellen Computer-Import anbieten:
   (optional optimiert) in den `DCIM`-Ordner kopiert.
 . Kabel erst trennen, wenn der Rahmen fertig importiert hat.
 
-Als kopiert gilt eine Datei erst, wenn sie im `DCIM`-Ordner in voller Größe liegt.
-Steht im Protokoll `UNSURE`, ist sie dort zwar zu sehen, aber nicht als vollständig
-bestätigt – dann bitte im Explorer nachsehen.
+Als kopiert gilt eine Datei erst, wenn sie im `DCIM`-Ordner in voller Größe liegt;
+sie verschwindet dann aus der Liste. Steht im Protokoll `UNSURE`, kann sie dort
+liegen, ist aber nicht als vollständig bestätigt – bei Geräten, die keine Dateigrößen
+nennen, gilt das für jede Datei. Dann bitte am Rahmen oder im Explorer nachsehen;
+bevor das Programm eine solche Datei noch einmal kopiert, fragt es nach.
+
+*Abbrechen* beendet auch eine laufende Kopie. Die Originale bleiben unverändert, am
+Rahmen kann eine unvollständige Datei zurückbleiben. Kommt nichts mehr an, gibt das
+Programm von selbst auf.
 
 Der Modus nutzt MTP über die Windows-Shell; manche Rahmen zeigen sich nur als
 Laufwerk oder gar nicht. Dann hilft der Netzwerk-Weg.
@@ -362,7 +380,8 @@ Nachteil: Die Engine ist ein eigenes GPL-Programm (siehe <<lizenz,Lizenz>>).
 | Kopplung inkl. privatem Schlüssel. *Sichern, nicht teilen.*
 
 | `%APPDATA%\frameo-uploader\settings.json`
-| Fenstereinstellungen (letzter Rahmen, Optionen).
+| Fenstereinstellungen (letzter Rahmen, Optionen). Ungültige Werte werden durch
+  die Vorgabe ersetzt.
 
 | `%APPDATA%\frameo-uploader\sent.json`
 | Sende-Protokoll für <<abgleich,Ordner abgleichen>>. Löschen setzt den
@@ -431,7 +450,7 @@ Projektstruktur:
 ----
 assets/          Icon, Screenshot, PowerShell-Skripte für den USB-Modus
 bin/             unframeo.exe (Engine) + ENGINE.txt (Stand/Lizenz)
-licenses/        GPL-3.0 und NOTICE der Engine
+licenses/        GPL-3.0 und NOTICE der Engine (auch in der EXE enthalten)
 third_party/     Quelltext der Engine (unframeo, Git-Submodul)
 src/frameo_uploader/
   engine.py      Aufruf und Auswertung von unframeo
@@ -450,7 +469,7 @@ tools/           Build-Skripte
 python -m unittest discover -s tests
 ----
 
-111 Tests: Auswertung der Engine-Ausgaben, Fehlerübersetzung, Abbruch,
+158 Tests: Auswertung der Engine-Ausgaben, Fehlerübersetzung, Abbruch,
 Bildoptimierung (Größe, Farben, Transparenz, Aufnahmedatum, defekte Dateien),
 Entfernen von Standort-/persönlichen Daten, Dateityp-Prüfung, Sende-Protokoll,
 USB-Suche und -Kopie (gegen einen lokalen Ordner bzw. eine nachgebildete
@@ -476,9 +495,12 @@ Dieses Programm steht unter *GPL-3.0-or-later*, weil es die Engine `unframeo`
 mitverteilt, die ihrerseits GPL-3.0 ist (sie portiert die C-Bibliothek
 `opensdg`).
 
-* `licenses/unframeo-GPL-3.0.txt` – Lizenztext
+* `LICENSE` – Lizenztext dieses Programms
+* `licenses/unframeo-GPL-3.0.txt` – Lizenztext der Engine
 * `licenses/unframeo-NOTICE.txt` – Hinweise und Herkunft
 * Quelle der Engine: https://github.com/borje/unframeo
+
+Die EXE enthält diese Texte; *Info → Lizenztexte* zeigt sie an.
 
 Dieses Programm ist *nicht* mit Frameo ApS oder Trifork verbunden und wird von
 beiden nicht unterstützt. „Frameo“ ist eine Marke der Frameo ApS.

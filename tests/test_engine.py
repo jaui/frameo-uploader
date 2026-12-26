@@ -110,6 +110,76 @@ class EngineTests(unittest.TestCase):
             self.engine.send(files, progress=progress)
         self.assertEqual(progress.indices, [0])
         self.assertEqual(progress.failed, [])
+        self.assertEqual(progress.unsure, [1])  # kann trotzdem angekommen sein
+
+    def test_abgerissenes_foto_wird_nicht_von_selbst_wiederholt(self) -> None:
+        # Auch nicht, wenn gleichzeitig eine andere Datei verschwindet.
+        self.engine.pair("12345678")
+        files = [self._photo("a.jpg"), self._photo("getrennt.jpg"), self._photo("b.jpg")]
+        aufrufe: list[list[str]] = []
+        original = Engine._run
+
+        def run(engine_, args, **kwargs):
+            aufrufe.append(args)
+            try:
+                return original(engine_, args, **kwargs)
+            finally:
+                files[2].unlink(missing_ok=True)
+
+        progress = SendProgress(total=3)
+        with mock.patch.object(Engine, "_run", run), self.assertRaises(EngineError):
+            self.engine.send(files, progress=progress)
+        self.assertEqual(len(aufrufe), 1)
+        self.assertEqual((progress.indices, progress.unsure), ([0], [1]))
+
+    def test_verschwundene_datei_haelt_die_uebrigen_nicht_auf(self) -> None:
+        self.engine.pair("12345678")
+        files = [self._photo(f"f{i}.jpg") for i in range(6)]
+        original = Engine._run
+
+        def run(engine_, args, **kwargs):
+            files[4].unlink(missing_ok=True)  # während des ersten Aufrufs
+            return original(engine_, args, **kwargs)
+
+        with mock.patch.object(Engine, "_run", run), \
+                mock.patch.object(Engine, "_fit_command", lambda _s, _a, _f, rest: rest[:3]):
+            result = self.engine.send(files)
+        self.assertEqual(result.indices, [0, 1, 2, 3, 5])
+        self.assertEqual(result.failed, [(4, "Datei nicht gefunden")])
+
+    def test_was_als_offen_gilt(self) -> None:
+        prefix = "unframeo: sending C:\\x\\a.jpg: frameo: "
+        faelle = {
+            "send MediaDataSegment: sdg: connection closed": True,
+            "waiting for the photo to be accepted: context deadline exceeded": True,
+            "etwas ganz Neues": True,
+            "the frame refused the photo: this client is not authorised": False,
+            "open C:\\x\\a.jpg: The system cannot find the file specified.": False,
+            "C:\\x\\a.jpg is empty": False,
+        }
+        self.engine.pair("12345678")
+        file = self._photo("a.jpg")
+        for text, offen in faelle.items():
+            def run(_args, on_line=None, text=text, **_kwargs):
+                on_line(prefix + text)
+                return 1, [prefix + text]
+
+            progress = SendProgress(total=1)
+            with self.subTest(text), mock.patch.object(self.engine, "_run", run):
+                with self.assertRaises(EngineError):
+                    self.engine.send([file], progress=progress)
+                self.assertEqual(progress.unsure, [0] if offen else [])
+        # Ohne Verbindung ging noch nichts hinaus.
+        progress = SendProgress(total=1)
+        meldung = 'unframeo: frame "X" did not answer: it may be switched off or off the network'
+
+        def ohne_verbindung(_args, on_line=None, **_kwargs):
+            on_line(meldung)
+            return 1, [meldung]
+
+        with mock.patch.object(self.engine, "_run", ohne_verbindung), self.assertRaises(EngineError):
+            self.engine.send([file], progress=progress)
+        self.assertEqual(progress.unsure, [])
 
     def test_send_gibt_nach_mehreren_ablehnungen_auf(self) -> None:
         # Z. B. voller Speicher: nicht für jedes Foto neu verbinden.
@@ -136,6 +206,7 @@ class EngineTests(unittest.TestCase):
                 self.engine.send(files, progress=progress)
         self.assertIn("Wartezeit", str(ctx.exception))
         self.assertEqual(progress.indices, [0])
+        self.assertEqual(progress.unsure, [1])
 
     def test_discover(self) -> None:
         found = self.engine.discover(1)
@@ -151,6 +222,8 @@ class EngineTests(unittest.TestCase):
         vorgabe = "nutzer@pc (the default; nothing is saved in C:\\x\\config.json)"
         with mock.patch.object(self.engine, "_run", return_value=(0, [vorgabe])):
             self.assertEqual(self.engine.client_name(), "nutzer@pc")
+            self.assertEqual(self.engine.client_name(saved_only=True), "")
+        self.assertEqual(self.engine.client_name(saved_only=True), "Papa")
 
     def test_forget(self) -> None:
         self.engine.pair("12345678")

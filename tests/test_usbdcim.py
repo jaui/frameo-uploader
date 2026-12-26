@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +19,13 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from frameo_uploader import usbdcim  # noqa: E402
+
+
+def ausgewertet(output: str, files: list[Path]) -> list[Path]:
+    progress = usbdcim.CopyProgress()
+    for line in output.splitlines():
+        progress.feed(line)
+    return [files[index] for index in progress.copied]
 
 
 class ParseTests(unittest.TestCase):
@@ -31,20 +39,23 @@ class ParseTests(unittest.TestCase):
             "COPIED\t1\tIMG_1_2.jpg",
             "FAILED\t2\tx.jpg",
         ])
-        seen: list[str] = []
-        copied = usbdcim._parse_copy_output(output, files, seen.append)
-        self.assertEqual(copied, files[:2])
-        self.assertEqual(len(seen), 6)
+        self.assertEqual(ausgewertet(output, files), files[:2])
 
     def test_fehler_wird_gemeldet(self) -> None:
         with self.assertRaises(RuntimeError) as ctx:
-            usbdcim._parse_copy_output("ERROR\tDCIM-Ordner am Gerät nicht gefunden.", [])
+            ausgewertet("ERROR\tDCIM-Ordner am Gerät nicht gefunden.", [])
         self.assertIn("DCIM", str(ctx.exception))
 
     def test_unbestaetigte_datei_zaehlt_nicht_als_kopiert(self) -> None:
         output = "UNSURE\t0\tclip.mp4\nCOPIED\t1\tfoto.jpg"
         files = [Path("clip.mp4"), Path("foto.jpg")]
-        self.assertEqual(usbdcim._parse_copy_output(output, files), files[1:])
+        self.assertEqual(ausgewertet(output, files), files[1:])
+
+    def test_gesehene_datei_ist_bis_zur_bestaetigung_unsicher(self) -> None:
+        progress = usbdcim.CopyProgress()
+        for line in ("SEEN\t0\ta.jpg", "SEEN\t1\tb.jpg", "COPIED\t0\ta.jpg", "WAIT\t1\t5", "QUEUED\t2\tc.jpg"):
+            progress.feed(line)
+        self.assertEqual((progress.copied, progress.unsure), ([0], [1]))
 
 
 class WartezeitTests(unittest.TestCase):
@@ -169,6 +180,156 @@ class CopyTests(unittest.TestCase):
         self.assertIn(["UNSURE", "0", "clip.mp4"], lines)
         self.assertNotIn("COPIED", [line[0] for line in lines])
 
+    def test_geraet_ohne_groessenangabe(self) -> None:
+        # Ob die Datei vollständig ist, lässt sich nicht sagen: nie „kopiert“
+        # melden, aber auch nicht die ganze Frist abwarten.
+        files = [self._file("a.jpg", "x" * 50), self._file("b.jpg", "x" * 60)]
+        start = time.monotonic()
+        lines = self._mit_attrappe(files, "-OhneGroesse", "-WaitSeconds", "40", "-SettleSeconds", "2")
+        self.assertLess(time.monotonic() - start, 25)
+        self.assertEqual(
+            [line for line in lines if line[0] in ("COPIED", "UNSURE", "FAILED")],
+            [["UNSURE", "0", "a.jpg"], ["UNSURE", "1", "b.jpg"]],
+        )
+
+    def test_gibt_frueh_auf_wenn_nichts_mehr_laeuft(self) -> None:
+        for modus, status in (("stockt", "UNSURE"), ("nichts", "FAILED")):
+            with self.subTest(modus):
+                file = self._file(f"{modus}.mp4", "x" * 5000)
+                start = time.monotonic()
+                lines = self._mit_attrappe(
+                    [file], "-Modus", modus, "-WaitSeconds", "40", "-SettleSeconds", "2"
+                )
+                self.assertLess(time.monotonic() - start, 25)
+                self.assertEqual(lines[-1], [status, "0", file.name])
+
+    def test_solange_die_quelle_gelesen_wird_gilt_nichts_als_fertig(self) -> None:
+        # Auch dann nicht, wenn das Gerät schon die volle Größe nennt.
+        for modus in ("haengt", "vorab"):
+            with self.subTest(modus):
+                file = self._file(f"{modus}.mp4", "x" * 5000)
+                start = time.monotonic()
+                lines = self._mit_attrappe(
+                    [file], "-Modus", modus, "-WaitSeconds", "7", "-SettleSeconds", "1"
+                )
+                self.assertGreater(time.monotonic() - start, 7)
+                self.assertEqual(lines[-1], ["UNSURE", "0", file.name])
+                self.assertIn(["WAIT", "1", "5"], lines)
+                self.assertNotIn("COPIED", [line[0] for line in lines])
+
+    def test_von_anderem_programm_geoeffnete_quelle(self) -> None:
+        file = self._file("offen.jpg", "x" * 500)
+        with open(file, "rb"):  # hindert die Prüfung, ob die Shell fertig ist
+            lines = self._mit_attrappe([file], "-WaitSeconds", "10")
+        self.assertIn(["COPIED", "0", "offen.jpg"], lines)
+        self.assertNotIn("RENAMED", [line[0] for line in lines])
+
+    def _kopie_mit_attrappe(self, modus: str, files: list[Path], **kwargs) -> usbdcim.CopyProgress:
+        """copy_files mit nachgebildeter Shell; das Ergebnis steht auch nach
+        einer Ausnahme in ``self.progress``."""
+        self.progress = usbdcim.CopyProgress()
+        original = usbdcim._script_command
+
+        def command(script, args):
+            cmd = original(script, args)
+            cmd[cmd.index("-File") + 1] = str(Path(__file__).with_name("shell_attrappe.ps1"))
+            return cmd + ["-Skript", str(usbdcim.asset_path(script)), "-Modus", modus]
+
+        with mock.patch.object(usbdcim, "_script_command", command):
+            usbdcim.copy_files(str(self.dcim), files, progress=self.progress, **kwargs)
+        return self.progress
+
+    def test_abbruch_beendet_die_kopie_und_laesst_die_quelle_in_ruhe(self) -> None:
+        files = [self._file("a.mp4", "a" * 5000), self._file("b.mp4", "b" * 5000)]
+        (self.dcim / "b.mp4").write_text("alt", encoding="utf-8")  # b wird umbenannt bereitgestellt
+        gesehen: list[str] = []
+        temp = self.dir / "temp"
+        temp.mkdir()
+        start = time.monotonic()
+        with mock.patch.object(tempfile, "tempdir", str(temp)):
+            with self.assertRaises(usbdcim.Cancelled):
+                self._kopie_mit_attrappe(
+                    "haengt", files, on_line=gesehen.append,
+                    stop=lambda: any(line.startswith("SEEN\t1") for line in gesehen),
+                )
+        self.assertLess(time.monotonic() - start, 20)  # Frist wären 180 s
+        self.assertEqual((self.progress.copied, self.progress.unsure), ([], [0, 1]))
+        self.assertEqual([f.read_text(encoding="utf-8")[:1] for f in files], ["a", "b"])
+        self.assertEqual((self.dcim / "b.mp4").read_text(encoding="utf-8"), "alt")
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_haengendes_skript_wird_nach_abbruch_beendet(self) -> None:
+        file = self._file("a.mp4", "a" * 5000)
+        script = self.dir / "haengt.ps1"
+        script.write_text("Write-Output \"SEEN`t0`ta.mp4\"; Start-Sleep 60", encoding="utf-8")
+        progress = usbdcim.CopyProgress()
+        start = time.monotonic()
+        with mock.patch.object(usbdcim, "asset_path", return_value=script), \
+                mock.patch.object(usbdcim, "_STOP_SECONDS", 1.0):
+            with self.assertRaises(usbdcim.Cancelled):
+                usbdcim.copy_files("x", [file], stop=lambda: bool(progress.unsure), progress=progress)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(progress.unsure, [0])
+
+    def test_beendetes_skript_laesst_offene_dateien_unsicher(self) -> None:
+        # Die Shell hat a und b bekommen, gemeldet wurde nur ein Fehler bei b.
+        files = [self._file(name, "x") for name in ("a.jpg", "b.jpg", "c.jpg")]
+        script = self.dir / "haengt.ps1"
+        script.write_text(
+            "Write-Output \"QUEUED`t0`ta.jpg\"; Write-Output \"QUEUED`t1`tb.jpg\"; "
+            "Write-Output \"FAILED`t1`tb.jpg\"; Start-Sleep 60", encoding="utf-8",
+        )
+        progress, zeilen = usbdcim.CopyProgress(), []
+        with mock.patch.object(usbdcim, "asset_path", return_value=script), \
+                mock.patch.object(usbdcim, "_STOP_SECONDS", 1.0):
+            with self.assertRaises(usbdcim.Cancelled):
+                usbdcim.copy_files(
+                    "x", files, on_line=zeilen.append, stop=lambda: len(zeilen) == 3, progress=progress
+                )
+        self.assertEqual((progress.copied, progress.unsure), ([], [0]))
+
+    def test_gelesene_quelle_ohne_sichtbares_ziel_ist_unsicher(self) -> None:
+        file = self._file("a.mp4", "a" * 5000)
+        lines = self._mit_attrappe([file], "-Modus", "unsichtbar", "-WaitSeconds", "2")
+        self.assertEqual(lines[-1], ["UNSURE", "0", "a.mp4"])
+
+    def test_zeitueberschreitung_beim_kopieren(self) -> None:
+        file = self._file("a.mp4", "a" * 5000)
+        script = self.dir / "haengt.ps1"
+        script.write_text("Write-Output \"COPIED`t0`ta.mp4\"; Start-Sleep 60", encoding="utf-8")
+        progress = usbdcim.CopyProgress()
+        with mock.patch.object(usbdcim, "asset_path", return_value=script), \
+                mock.patch.object(usbdcim, "_wait_times", return_value=(1, -115)):
+            with self.assertRaises(RuntimeError) as ctx:
+                usbdcim.copy_files("x", [file], progress=progress)
+        self.assertIn("Zeitüberschreitung", str(ctx.exception))
+        self.assertEqual(progress.copied, [0])
+
+    def test_abgestuerztes_skript_gilt_nicht_als_erfolg(self) -> None:
+        script = self.dir / "kaputt.ps1"
+        script.write_text("throw 'Absicht'", encoding="utf-8")
+        with mock.patch.object(usbdcim, "asset_path", return_value=script):
+            with self.assertRaises(RuntimeError):
+                usbdcim.copy_files("x", [self._file("a.jpg", "x")])
+
+    def test_ungewoehnliche_namen_halten_den_rest_nicht_auf(self) -> None:
+        halb = self._file("halb \ud83c.jpg", "x")
+        ganz = self._file("Emoji 🎄 [1] 'x' $a.jpg", "y")
+        self.assertEqual(usbdcim.copy_files(str(self.dcim), [halb, ganz]), [ganz])
+        self.assertEqual([p.name for p in self.dcim.iterdir()], [ganz.name])
+
+    def test_gesperrte_datei_haelt_den_rest_nicht_auf(self) -> None:
+        import msvcrt
+
+        gesperrt, ok = self._file("gesperrt.jpg", "x" * 10), self._file("ok.jpg", "y")
+        with open(gesperrt, "r+b") as handle:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 10)
+            try:
+                self.assertEqual(usbdcim.copy_files(str(self.dcim), [gesperrt, ok]), [ok])
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 10)
+
     def test_wartet_weiter_solange_dateien_ankommen(self) -> None:
         # Zusammen dauert es länger als WaitSeconds, aber es geht stetig voran.
         files = [self._file(f"clip{i}.mp4", "x" * (5000 + i)) for i in range(4)]
@@ -212,6 +373,17 @@ class FindTests(unittest.TestCase):
     def test_dcim_direkt_am_geraet(self) -> None:
         found = self._suche(self._ordner("Kamera", "::k", self._ordner("DCIM", "::k\\d")))
         self.assertEqual([(d.name, d.dcim_path) for d in found], [("Kamera", "::k\\d")])
+
+    def test_unlesbarer_speicher_verdeckt_die_uebrigen_nicht(self) -> None:
+        intern = self._ordner("Interner Speicher", "::r\\s1", self._ordner("DCIM", "::r\\s1\\d"))
+        karte = dict(self._ordner("SD-Karte", "::r\\s2"), defekt=True)
+        for speicher in ((intern, karte), (karte, intern)):
+            found = self._suche(self._ordner("Rahmen", "::r", *speicher))
+            self.assertEqual(
+                [(d.name, d.dcim_path) for d in found], [("Rahmen – Interner Speicher", "::r\\s1\\d")]
+            )
+        found = self._suche(self._ordner("Rahmen", "::r", karte))
+        self.assertEqual([(d.name, d.has_dcim) for d in found], [("Rahmen", False)])
 
     def test_geraet_ohne_dcim(self) -> None:
         found = self._suche(self._ordner("Rahmen", "::r", self._ordner("Speicher", "::r\\s")))

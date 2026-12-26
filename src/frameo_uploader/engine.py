@@ -105,6 +105,9 @@ class SendProgress:
     current: str = ""
     # Nicht gesendete Dateien: (Index in der übergebenen Liste, Grund).
     failed: list[tuple[int, str]] = field(default_factory=list)
+    # Dateien, bei denen die Übertragung abriss: sie können trotzdem schon am
+    # Rahmen sein und dürfen deshalb nicht stillschweigend noch einmal hinaus.
+    unsure: list[int] = field(default_factory=list)
     # Jedes bestätigte Foto in Sende-Reihenfolge: ids[k] ist die Kennung am
     # Rahmen, indices[k] der Index in der übergebenen Liste.
     ids: list[int] = field(default_factory=list)
@@ -112,11 +115,13 @@ class SendProgress:
 
 
 class EngineError(RuntimeError):
-    """Fehler mit bereits übersetzter, anzeigbarer Meldung."""
+    """Fehler mit bereits übersetzter, anzeigbarer Meldung. ``killed``: die
+    Engine lief schon und wurde beendet (Abbruch oder Zeitüberschreitung)."""
 
-    def __init__(self, message: str, raw: str = ""):
+    def __init__(self, message: str, raw: str = "", killed: bool = False):
         super().__init__(message)
         self.raw = raw
+        self.killed = killed
 
 
 # --------------------------------------------------------------------------
@@ -363,10 +368,11 @@ class Engine:
         if killed["value"]:
             raise EngineError(
                 "Die Übertragung wurde nach langer Wartezeit abgebrochen.\n"
-                "Bitte prüfen, ob der Rahmen eingeschaltet und online ist."
+                "Bitte prüfen, ob der Rahmen eingeschaltet und online ist.",
+                killed=True,
             )
         if self.cancelled:
-            raise EngineError("Abgebrochen.")
+            raise EngineError("Abgebrochen.", killed=True)
 
         return proc.returncode or 0, lines
 
@@ -426,11 +432,13 @@ class Engine:
         self._check(code, lines)
         return "\n".join(lines)
 
-    def client_name(self) -> str:
-        """Name, unter dem die Rahmen diesen PC anzeigen (gilt für alle)."""
+    def client_name(self, saved_only: bool = False) -> str:
+        """Name, unter dem die Rahmen diesen PC anzeigen (gilt für alle). Mit
+        ``saved_only`` leer, wenn noch keiner festgelegt wurde."""
         code, lines = self._run(["name"], timeout=30)
         text = self._check(code, lines).strip()
-        return re.sub(r" \(the default; nothing is saved in .*\)$", "", text)
+        name = re.sub(r" \(the default; nothing is saved in .*\)$", "", text)
+        return "" if saved_only and name != text else name
 
     def info(self, frame: str | None = None) -> FrameInfo:
         args = ["-discover", "5s"]
@@ -519,7 +527,9 @@ class Engine:
         """Sendet alle Dateien der Reihe nach.
 
         Dateien, die sich nicht senden lassen oder die der Rahmen ablehnt,
-        landen in ``progress.failed``; die übrigen gehen trotzdem hinaus."""
+        landen in ``progress.failed``; die übrigen gehen trotzdem hinaus. Reißt
+        die Verbindung ab, endet der Durchgang mit EngineError; das betroffene
+        Foto steht in ``progress.unsure`` und wird hier nie noch einmal gesendet."""
         progress = progress or SendProgress(total=len(files))
         args = ["-discover", "5s"]
         if frame:
@@ -540,14 +550,22 @@ class Engine:
                     good.append(index)
             return good
 
-        rest = drop_bad(list(range(len(files))))
+        rest = list(range(len(files)))
         refused = 0
         while rest:
             batch = self._fit_command(args, files, rest)
+            # Direkt vor jedem Aufruf: seit dem Start kann eine Datei
+            # verschwunden sein, und die Engine bräche daran ganz ab.
+            good = drop_bad(batch)
+            if len(good) < len(batch):
+                rest = good + rest[len(batch):]
+                continue
             before = progress.sent
             try:
                 self._send_batch(args, files, batch, progress, on_line)
             except EngineError as exc:
+                if progress.unsure:
+                    raise
                 rest = rest[progress.sent - before:]
                 if progress.sent > before:
                     refused = 0
@@ -583,7 +601,7 @@ class Engine:
         self, args: list[str], files: list[Path], batch: list[int], progress: SendProgress, on_line
     ) -> None:
         """Ein Aufruf der Engine (eine Verbindung) für die Dateien ``batch``."""
-        largest = max(files[index].stat().st_size for index in batch)
+        largest = max(_size(files[index]) for index in batch)
         idle = _IDLE_SECONDS + largest / _MIN_RATE
         # -timeout gilt in der Engine für den ganzen Durchgang und ist deshalb
         # großzügig; ob es noch vorangeht, überwacht _run.
@@ -592,8 +610,10 @@ class Engine:
 
         before = progress.sent
         errors: list[str] = []
+        broken_off = False  # die Engine war mitten in einem Foto
 
         def handle(line: str) -> None:
+            nonlocal broken_off
             match = _SENT_RE.match(line.strip())
             if match:
                 progress.indices.append(batch[progress.sent - before])
@@ -602,27 +622,54 @@ class Engine:
                 progress.current = ""
             else:
                 # Ohne den Dateinamen, der sonst die Übersetzung stören könnte.
-                errors.append(re.sub(r"^unframeo: sending .*: frameo: ", "unframeo: ", line))
+                reason = _SENDING_RE.sub("unframeo: ", line)
+                if reason != line and not _SETTLED_RE.match(reason):
+                    broken_off = True
+                errors.append(reason)
                 if line.startswith("unframeo:"):
                     progress.current = line
             if on_line:
                 on_line(line)
 
-        code, _lines = self._run(args, timeout=idle, restart_timeout=True, on_line=handle)
+        def open_photos() -> list[int]:
+            return batch[progress.sent - before:]
+
+        try:
+            code, _lines = self._run(args, timeout=idle, restart_timeout=True, on_line=handle)
+        except EngineError as exc:
+            if exc.killed:
+                progress.unsure += open_photos()[:1]
+            raise
+        if broken_off:
+            progress.unsure += open_photos()[:1]
         if code != 0:
             raw = "\n".join(errors)
             raise EngineError(translate(raw), raw=raw)
         if progress.sent - before < len(batch):
+            progress.unsure += open_photos()
             raise EngineError("Die Übertragungs-Engine hat nicht alle Fotos bestätigt.")
 
 
 _SENT_RE = re.compile(r"^Sent .+ as (\d+)\.$")
+_SENDING_RE = re.compile(r"^unframeo: sending .*: frameo: ")
+# Gründe, bei denen feststeht, dass das Foto nicht am Rahmen ist: abgelehnt oder
+# gar nicht erst gelesen. Nach allen anderen ist es offen.
+_SETTLED_RE = re.compile(
+    r"^unframeo: (the frame refused |open |read (?!tcp|udp)|.* is empty$|.*larger than the protocol)"
+)
+
+
+def _size(path: Path) -> int:
+    try:
+        return Path(path).stat().st_size
+    except OSError:
+        return 0
 
 
 def _send_problem(path: Path) -> str:
     """Warum die Engine diese Datei nicht senden kann (leer = alles gut)."""
     problem = file_problem(path)
-    if not problem and Path(path).stat().st_size > _MAX_BYTES:
+    if not problem and _size(path) > _MAX_BYTES:
         problem = "Datei ist zu groß (über 2 GB)"
     return problem
 

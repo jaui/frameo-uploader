@@ -31,10 +31,17 @@ if (-not (Test-Path (Join-Path $Source "go.mod"))) {
           "git submodule update --init third_party/unframeo"
 }
 
+# Nur zur Anzeige. Mit "Stop" bräche PowerShell 5.1 ab, sobald git auf stderr
+# schreibt, z. B. bei Quelltext aus einem Archiv ohne .git.
+function Get-GitOutput {
+    $ErrorActionPreference = "Continue"
+    git -C $Source @args 2>$null
+}
+
 if (Get-Command git -ErrorAction SilentlyContinue) {
-    $commit = (git -C $Source rev-parse HEAD 2>$null)
+    $commit = Get-GitOutput rev-parse HEAD
     if ($commit) { Write-Host "Stand:  $($commit.Trim())" }
-    $dirty = (git -C $Source status --porcelain 2>$null)
+    $dirty = Get-GitOutput status --porcelain
     if ($dirty) { Write-Warning "third_party\unframeo hat lokale Änderungen:`n$dirty" }
 }
 

@@ -29,6 +29,18 @@ def asset_path(name: str) -> Path:
     return resource_dir() / "assets" / name
 
 
+def license_files() -> list[tuple[str, Path]]:
+    """Mitgelieferte Lizenztexte: (Überschrift, Datei). tools/build-exe.ps1 packt
+    sie unter denselben Pfaden in die EXE."""
+    base = resource_dir()
+    return [
+        ("Frameo Uploader", base / "LICENSE"),
+        ("unframeo", base / "licenses" / "unframeo-GPL-3.0.txt"),
+        ("unframeo – Hinweise", base / "licenses" / "unframeo-NOTICE.txt"),
+        ("Stand der Engine", base / "bin" / "ENGINE.txt"),
+    ]
+
+
 def data_dir() -> Path:
     """Ordner für eigene Einstellungen (nicht die Kopplungsdatei)."""
     roaming = os.environ.get("APPDATA")

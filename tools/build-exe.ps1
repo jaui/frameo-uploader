@@ -38,6 +38,9 @@ $args = @(
     "--icon", "assets\icon.ico",
     "--add-data", "assets;assets",
     "--add-data", "bin;bin",
+    # GPL: wer die EXE weitergibt, muss die Lizenztexte mitliefern.
+    "--add-data", "licenses;licenses",
+    "--add-data", "LICENSE;.",
     "--paths", "src",
     "--hidden-import", "PIL._tkinter_finder"
 )

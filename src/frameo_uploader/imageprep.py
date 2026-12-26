@@ -38,34 +38,43 @@ SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 # EXIF-Verzeichnisse und Datumsfelder.
 _IFD_EXIF = 0x8769
-_IFD_GPS = 0x8825
-_TAG_MAKE = 0x010F
-_TAG_MODEL = 0x0110
+_IFD_INTEROP = 0xA005
 _TAG_ORIENTATION = 0x0112
 _TAG_DATETIME = 306
 _TAG_DATETIME_ORIGINAL = 36867
 _TAG_DATETIME_DIGITIZED = 36868
 
-# Persönliche Angaben, die nicht auf den Rahmen gehören. Der Standort (GPS)
-# wird immer entfernt; außerdem Fotograf, Besitzer, Seriennummern und die
-# Herstellerdaten (MakerNote), in denen manche Kameras ebenfalls Standort oder
-# Seriennummer ablegen.
-_PRIVATE_IFD0_TAGS = (
-    0x013B,  # Artist
-    0x8298,  # Copyright
-    0x9C9D,  # XPAuthor (Windows-Explorer)
-    0x02BC,  # XMP
-    0x83BB,  # IPTC
-    0x8649,  # Photoshop-Block (enthält IPTC)
-    0xC62F,  # CameraSerialNumber
+# Nur diese Angaben gehen mit auf den Rahmen: Kamera, Aufnahmedatum mit
+# Zeitzone, Belichtung, Ausrichtung und was die Darstellung bestimmt. Alles
+# andere entfällt, auch unbekannte Felder: Standort, Namen, Beschreibungen,
+# Kommentare, Stichwörter, Seriennummern, Herstellerdaten, Vorschaubilder.
+_DATE_TAGS = (
+    _TAG_DATETIME_ORIGINAL, _TAG_DATETIME_DIGITIZED,
+    0x9010, 0x9011, 0x9012,  # Zeitzonen (OffsetTime…)
+    0x9290, 0x9291, 0x9292,  # Sekundenbruchteile
+    0x882A,                  # TimeZoneOffset
 )
-_PRIVATE_EXIF_TAGS = (
-    0x927C,  # MakerNote
-    0xA420,  # ImageUniqueID
-    0xA430,  # CameraOwnerName
-    0xA431,  # BodySerialNumber
-    0xA435,  # LensSerialNumber
+_KEEP_TIFF_TAGS = (0x010F, 0x0110, _TAG_DATETIME, *_DATE_TAGS)  # Hersteller, Modell
+_KEEP_IFD0_TAGS = (
+    *_KEEP_TIFF_TAGS,
+    _TAG_ORIENTATION,
+    0x011A, 0x011B, 0x0128,  # Auflösung (dpi)
+    0x0211, 0x0213, 0x0214,  # Farbmodell YCbCr
 )
+_KEEP_EXIF_TAGS = (
+    *_DATE_TAGS,
+    0x829A, 0x829D, 0x8822, 0x8827,  # Belichtungszeit, Blende, Programm, ISO
+    0x8830, 0x8831, 0x8832, 0x8833, 0x8834, 0x8835,  # Empfindlichkeit
+    0x9201, 0x9202, 0x9203, 0x9204, 0x9205, 0x9206, 0x9207, 0x9208, 0x9209, 0x920A,
+    0xA20E, 0xA20F, 0xA210, 0xA215, 0xA217,  # Sensor
+    0xA300, 0xA301, 0xA401, 0xA402, 0xA403, 0xA404, 0xA405, 0xA406,
+    0xA407, 0xA408, 0xA409, 0xA40A, 0xA40C,  # Aufnahmeart
+    0xA432, 0xA433, 0xA434,  # Objektiv (ohne Seriennummer)
+    0x9000, 0x9101, 0x9102, 0xA000, 0xA001, 0xA002, 0xA003, 0xA500,  # Darstellung
+)
+_KEEP_INTEROP_TAGS = (1, 2)  # Farbraum-Kennung (R98 = sRGB, R03 = Adobe RGB)
+
+_NOTE_CLEANED = "Metadaten bereinigt, ohne Standort/persönliche Daten"
 
 # Ein JPEG-APP1-Segment fasst höchstens 65533 Nutzbytes.
 _MAX_APP1 = 65533
@@ -189,44 +198,28 @@ def _timestamp(moment: datetime) -> float:
         return (moment - datetime(1970, 1, 1)).total_seconds() + time.timezone
 
 
-def _tiff_exif(tags) -> "Image.Exif | None":
-    """EXIF-Daten für die JPEG-Kopie eines TIFF. Dort stehen sie direkt in den
-    TIFF-Tags; übernommen werden nur Kamera, Datum und das Exif-Verzeichnis,
-    denn der Rest beschreibt den Aufbau der TIFF-Datei."""
-    try:
-        exif = Image.Exif()
-        for tag in (_TAG_MAKE, _TAG_MODEL, _TAG_DATETIME):
-            if tag in tags:
-                exif[tag] = tags[tag]
-        exif.get_ifd(_IFD_EXIF).update(tags.get_ifd(_IFD_EXIF))
-        return _load_exif(exif.tobytes())
-    except Exception:
-        return None
-
-
-def _strip_private(exif) -> bool:
-    """Entfernt Standort und persönliche Angaben. True, wenn etwas entfernt wurde."""
+def _clean_exif(exif, ifd0_tags=_KEEP_IFD0_TAGS) -> "Image.Exif | None":
+    """Neue EXIF-Daten, die nur die erlaubten Angaben enthalten (oder None).
+    Löst eine Ausnahme aus, wenn sie sich nicht schreiben lassen."""
     if exif is None:
-        return False
-    removed = False
-    for tag in (_IFD_GPS, *_PRIVATE_IFD0_TAGS):
+        return None
+    clean = Image.Exif()
+    clean.endian = exif.endian
+    for tag in ifd0_tags:
         if tag in exif:
-            del exif[tag]
-            removed = True
-    if _IFD_EXIF in exif:
-        try:
-            sub = exif.get_ifd(_IFD_EXIF)
-        except Exception:
-            sub = None
-        if sub is None:
-            del exif[_IFD_EXIF]
-            removed = True
-        else:
-            for tag in _PRIVATE_EXIF_TAGS:
-                if tag in sub:
-                    del sub[tag]
-                    removed = True
-    return removed
+            clean[tag] = exif[tag]
+    try:
+        sub = exif.get_ifd(_IFD_EXIF)
+        interop = exif.get_ifd(_IFD_INTEROP) if _IFD_INTEROP in sub else {}
+    except Exception:  # beschädigtes Unterverzeichnis
+        sub, interop = {}, {}
+    keep = {tag: sub[tag] for tag in _KEEP_EXIF_TAGS if tag in sub}
+    interop = {tag: interop[tag] for tag in _KEEP_INTEROP_TAGS if tag in interop}
+    if interop:
+        keep[_IFD_INTEROP] = interop
+    if keep:
+        clean.get_ifd(_IFD_EXIF).update(keep)
+    return _load_exif(clean.tobytes())
 
 
 def _exif_bytes(exif) -> bytes | None:
@@ -242,10 +235,22 @@ def _exif_bytes(exif) -> bytes | None:
     return data
 
 
-# Diese APP-Segmente braucht der Rahmen zum Anzeigen: Dateikennung, Farbprofil
-# und Adobes Angabe zur Farbumrechnung. Alles andere (XMP, IPTC, Vorschaubilder,
-# Herstellerdaten …) kann Standort oder Namen enthalten und entfällt.
-_KEEP_SEGMENTS = {0xE0: b"", 0xE2: b"ICC_PROFILE\x00", 0xEE: b"Adobe"}
+def _keep_segment(marker: int, payload: bytes) -> bytes | None:
+    """Nutzdaten eines JPEG-Segments, soweit sie zum Anzeigen nötig sind (None =
+    entfällt). Übrig bleiben Bildaufbau, Dateikennung, Farbprofil und Adobes
+    Angabe zur Farbumrechnung. Alles andere (XMP, IPTC, Kommentare,
+    Vorschaubilder, Herstellerdaten …) kann Standort oder Namen enthalten."""
+    if 0xC0 <= marker <= 0xCF or 0xDB <= marker <= 0xDF:
+        return payload
+    if marker == 0xE0 and payload.startswith(b"JFIF\x00") and len(payload) >= 14:
+        # Dahinter kann ein Vorschaubild stehen (Breite und Höhe auf 0 setzen).
+        return payload if len(payload) == 14 else payload[:12] + b"\x00\x00"
+    if marker == 0xE2 and payload.startswith(b"ICC_PROFILE\x00"):
+        return payload
+    if marker == 0xEE and payload.startswith(b"Adobe"):
+        return payload[:12]
+    return None
+
 
 # Nächster Marker hinter den Bilddaten (FF 00 und RST gehören zu den Daten).
 _NEXT_MARKER = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]")
@@ -289,8 +294,9 @@ def _rewrite_jpeg_metadata(data: bytes, exif: bytes | None) -> tuple[bytes, bool
         end = pos + 2 + length
         if length < 2 or end > len(data):
             raise ValueError("abgeschnittenes JPEG")
-        segment = data[pos:end]
         payload = data[pos + 4:end]
+        if marker == 0xD8:  # zweiter Bildanfang mitten im Bild
+            raise ValueError("ungültige JPEG-Struktur")
         if marker == 0xDA:  # Bilddaten bis zum nächsten Marker übernehmen
             following = _NEXT_MARKER.search(data, end)
             if following is None:
@@ -302,11 +308,12 @@ def _rewrite_jpeg_metadata(data: bytes, exif: bytes | None) -> tuple[bytes, bool
         if marker == 0xE1 and payload.startswith(b"Exif\x00\x00") and not exif_seen:
             exif_seen = True
             continue
-        if marker == 0xFE or 0xE0 <= marker <= 0xEF:
-            keep = _KEEP_SEGMENTS.get(marker)
-            if keep is None or not payload.startswith(keep):
-                removed = True
-                continue
+        kept = _keep_segment(marker, payload)
+        if kept is None:
+            removed = True
+            continue
+        removed = removed or kept != payload
+        segment = bytes((0xFF, marker)) + (len(kept) + 2).to_bytes(2, "big") + kept
         if marker == 0xE0 and not body and not after_app0:
             head += segment  # JFIF-APP0 bleibt vorn
             after_app0 = True
@@ -382,7 +389,11 @@ def prepare_one(
     problem = file_problem(source)
     if problem:
         return Prepared(source=source, path=source, error=problem)
-    size_in = source.stat().st_size
+    try:
+        info_in = source.stat()
+    except OSError:  # inzwischen verschwunden (USB-Stick, Netzlaufwerk)
+        return Prepared(source=source, path=source, error="Datei nicht gefunden")
+    size_in = info_in.st_size
     suffix = source.suffix.lower()
 
     # Videos und unbekannte Dateien reichen wir unverändert weiter.
@@ -394,27 +405,35 @@ def prepare_one(
         with Image.open(source) as opened:
             opened.load()
             raw_exif = opened.info.get("exif")
+            # MPO: JPEG mit weiteren Bildern dahinter (Vorschau, HDR-Zusatzbild).
+            already_jpeg = suffix in (".jpg", ".jpeg") and opened.format in ("JPEG", "MPO")
             if opened.format == "TIFF":
-                tags = opened.getexif()
-                capture = _exif_datetime(tags)
-                exif = _tiff_exif(tags)
+                # EXIF steht direkt in den TIFF-Tags; deren Rest beschreibt den
+                # Aufbau der TIFF-Datei und gehört nicht in die JPEG-Kopie.
+                exif, wanted = opened.getexif(), _KEEP_TIFF_TAGS
             else:
-                exif = _load_exif(raw_exif)
-                capture = _exif_datetime(exif)
-            # Ein unlesbarer EXIF-Block wird sicherheitshalber ebenfalls entfernt.
-            removed = _strip_private(exif) or bool(raw_exif and exif is None)
+                exif, wanted = _load_exif(raw_exif), _KEEP_IFD0_TAGS
+                orientation = opened.getexif().get(_TAG_ORIENTATION)
+                if already_jpeg and orientation in range(2, 9) and _TAG_ORIENTATION not in (exif or {}):
+                    # Steht nur in XMP, und das entfällt.
+                    exif = Image.Exif() if exif is None else exif
+                    exif[_TAG_ORIENTATION] = orientation
+            capture = _exif_datetime(exif)
+            exif_ok = True
+            try:
+                exif = _clean_exif(exif, wanted)
+            except Exception:  # Angaben nicht darstellbar: neu kodieren, ohne EXIF
+                exif, exif_ok = None, False
             im = ImageOps.exif_transpose(opened)
             width, height = im.size
             long_side = max(width, height)
             needs_resize = bool(max_side) and long_side > int(max_side)
-            # MPO: JPEG mit weiteren Bildern dahinter (Vorschau, HDR-Zusatzbild).
-            already_jpeg = suffix in (".jpg", ".jpeg") and opened.format in ("JPEG", "MPO")
             exif_data = _exif_bytes(exif)
 
             cleaned = None
-            if not needs_resize and already_jpeg and (exif_data or not exif):
-                # Bild nicht neu kodieren (beste Qualität). Nur Metadaten mit
-                # Standort/persönlichen Angaben werden verlustfrei ersetzt.
+            if not needs_resize and already_jpeg and exif_ok and (exif_data or not exif):
+                # Bild nicht neu kodieren (beste Qualität). Nur die Metadaten
+                # werden verlustfrei durch die bereinigten ersetzt.
                 original = source.read_bytes()
                 try:
                     cleaned, extra_removed = _rewrite_jpeg_metadata(original, exif_data)
@@ -422,10 +441,10 @@ def prepare_one(
                     pass  # ungewöhnlicher Aufbau: unten neu kodieren
 
             if cleaned is not None:
-                if removed or extra_removed:
+                if extra_removed or (exif_data or b"") != (raw_exif or b""):
                     out.write_bytes(cleaned)
-                    note = "Standort/persönliche Daten entfernt"
-                elif capture is not None and abs(source.stat().st_mtime - _timestamp(capture)) > 2:
+                    note = _NOTE_CLEANED
+                elif capture is not None and abs(info_in.st_mtime - _timestamp(capture)) > 2:
                     # Die Engine nimmt das Aufnahmedatum aus dem Dateidatum,
                     # nicht aus EXIF. Weicht es ab (z. B. heruntergeladene
                     # Fotos), geht eine bit-gleiche Kopie mit Aufnahmedatum raus.
@@ -445,6 +464,10 @@ def prepare_one(
             else:
                 im = _to_8bit(im)
                 if needs_resize:
+                    if im.mode in ("1", "P", "PA"):
+                        # In diesen Formaten verkleinert Pillow ohne Glättung.
+                        alpha = im.mode == "PA" or "transparency" in im.info
+                        im = im.convert("L" if im.mode == "1" else "RGBA" if alpha else "RGB")
                     scale = int(max_side) / long_side
                     newsize = (max(1, round(width * scale)), max(1, round(height * scale)))
                     im = im.resize(newsize, Image.Resampling.LANCZOS)
@@ -475,7 +498,7 @@ def prepare_one(
     size_out = out.stat().st_size
     # Aufnahmezeitpunkt zusätzlich als Dateidatum setzen: die Engine übernimmt
     # den Zeitstempel, wenn das Bild kein EXIF-Datum enthält.
-    stamps = [source.stat().st_mtime]
+    stamps = [info_in.st_mtime]
     if capture:
         stamps.insert(0, _timestamp(capture))
     for stamp in stamps:
@@ -506,6 +529,8 @@ class WorkArea:
         self._used: set[str] = set()
 
     def _unique_name(self, stem: str) -> str:
+        # Ein halbes Emoji im Namen ließe sich nicht als UTF-8 weitergeben.
+        stem = stem.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
         stem = stem[:60] or "bild"
         candidate = f"{stem}.jpg"
         counter = 2

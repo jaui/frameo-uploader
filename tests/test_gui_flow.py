@@ -202,18 +202,20 @@ class GuiFlowTests(unittest.TestCase):
         kopiert = self.usb_kopie()
         self.assertEqual([p.name for p, _groesse in kopiert], ["a.jpg"])
 
-    def usb_kopie(self) -> list:
+    def usb_kopie(self, copy_files=None) -> list:
         """Startet die USB-Kopie mit einem gedachten Gerät. Liefert je kopierter
         Datei den Pfad und die Bildgröße."""
         from PIL import Image
 
         kopiert: list = []
 
-        def copy_files(_ziel, files, on_line=None):
+        def alles(_ziel, files, **_kwargs):
             for file in files:
                 with Image.open(file) as im:
                     kopiert.append((file, im.size))
             return files
+
+        copy_files = copy_files or alles
 
         device = self.gui.usbdcim.UsbDevice("Rahmen", "::x", "::x\\DCIM")
         with mock.patch.object(self.gui.usbdcim, "copy_files", copy_files):
@@ -221,6 +223,160 @@ class GuiFlowTests(unittest.TestCase):
             self.app._usb_copy()
             self.assertTrue(self.wait_for(lambda: not self.app.busy, timeout=30))
         return kopiert
+
+    def dialoge(self) -> list[tuple[str, str]]:
+        """Sammelt ab jetzt alle Meldungen als (Titel, Text)."""
+        gezeigt: list[tuple[str, str]] = []
+        for art in ("showinfo", "showwarning", "showerror"):
+            setattr(self.gui.messagebox, art, lambda title, text="", **k: gezeigt.append((title, text)))
+        return gezeigt
+
+    def test_usb_ausgelassene_fotos_werden_mit_grund_genannt(self) -> None:
+        kaputt = self.dir / "kaputt.jpg"
+        kaputt.write_bytes(b"kein bild")
+        self.app._add_paths([kaputt, self.photo("a.jpg")])
+        self.gui.messagebox.askyesno = lambda *a, **k: False
+        gezeigt = self.dialoge()
+        self.usb_kopie()
+        self.assertIn("kaputt.jpg: Standort/persönliche Daten nicht entfernbar", gezeigt[0][1])
+        for rat in ("manuell", "von Hand", "versucht es noch einmal"):
+            self.assertNotIn(rat, gezeigt[0][1])
+
+    def test_usb_zweiter_versuch_kopiert_nur_den_rest(self) -> None:
+        self.app._add_paths([self.photo(f"{name}.jpg") for name in "abc"])
+        gezeigt = self.dialoge()
+
+        def nur_teilweise(_ziel, files, *, progress, **_kwargs):
+            progress.feed("SEEN\t0\ta.jpg")
+            progress.feed("COPIED\t0\ta.jpg")
+            progress.feed("SEEN\t1\tb.jpg")
+            raise RuntimeError("Gerät getrennt")
+
+        self.usb_kopie(nur_teilweise)
+        self.assertEqual(self.dateinamen(), ["b.jpg", "c.jpg"])
+        titel, text = gezeigt[-1]
+        self.assertEqual(titel, "Kopieren fehlgeschlagen")
+        self.assertIn("Gerät getrennt", text)
+        self.assertIn("evtl. unvollständig:\n• b.jpg", text)
+        self.assertIn("1 Datei(en) wurden nicht kopiert", text)
+
+        # b ist vielleicht schon dort: nicht ungefragt als b_2 anlegen.
+        fragen: list[str] = []
+        self.gui.messagebox.askyesno = lambda _t, text, **k: bool(fragen.append(text))
+        self.assertEqual([p.name for p, _size in self.usb_kopie()], ["c.jpg"])
+        self.assertIn("b.jpg", fragen[0])
+        self.assertEqual(self.dateinamen(), ["b.jpg"])
+        self.gui.messagebox.askyesno = lambda *a, **k: True
+        self.assertEqual([p.name for p, _size in self.usb_kopie()], ["b.jpg"])
+        self.assertEqual(self.dateinamen(), [])
+        self.assertEqual(gezeigt[-1][0], "Kopiert")
+
+    def test_usb_kopie_laesst_sich_abbrechen(self) -> None:
+        self.app._add_paths([self.photo("a.jpg"), self.photo("b.jpg")])
+        gezeigt = self.dialoge()
+        zustand: list[str] = []
+
+        def langsam(_ziel, files, *, stop, progress, on_line, **_kwargs):
+            progress.feed("COPIED\t0\ta.jpg")
+            on_line("WAIT\t1\t40")
+            self.app._post("call", lambda: zustand.extend([
+                str(self.app.usb_cancel_btn.cget("state")), self.app.usb_hint.cget("text"),
+            ]))
+            self.app._post("call", self.app._cancel)
+            while not stop():
+                time.sleep(0.01)
+            raise self.gui.Cancelled()
+
+        self.usb_kopie(langsam)
+        self.assertEqual(zustand[0], "normal")
+        self.assertIn("1 von 2", zustand[1])
+        self.assertIn("seit 40 s kein Fortschritt", zustand[1])
+        self.assertEqual(gezeigt[-1][0], "Abgebrochen")
+        self.assertEqual(self.dateinamen(), ["b.jpg"])
+        self.assertEqual(str(self.app.usb_cancel_btn.cget("state")), "disabled")
+
+    def test_abgerissenes_foto_haelt_die_uebrigen_nicht_auf(self) -> None:
+        self.koppeln()
+        self.app._add_paths([self.photo(n) for n in ("a.jpg", "getrennt.jpg", "b.jpg", "c.jpg")])
+        gezeigt = self.dialoge()
+        fragen: list[str] = []
+        antwort = True
+
+        def frage(_title, text, **k) -> bool:
+            fragen.append(text)
+            return antwort
+
+        self.gui.messagebox.askyesno = frage
+        self.assertEqual(self.senden().count("Sent "), 1)
+        self.assertEqual(fragen, [])
+        self.assertIn("Offen ist, ob angekommen:\n• getrennt.jpg", gezeigt[-1][1])
+
+        log = self.senden()  # erst die übrigen, dann noch einmal das offene
+        self.assertIn("getrennt.jpg", fragen[0])
+        self.assertEqual(log.count("Sent "), 2)
+        self.assertEqual(self.dateinamen(), ["getrennt.jpg"])
+
+        antwort = False  # liegt schon auf dem Rahmen
+        self.assertEqual(self.senden().count("Sent "), 0)
+        self.assertEqual(self.dateinamen(), ["getrennt.jpg"])
+
+        # Auch nach einem Neustart und über „Ordner abgleichen“ nicht ungefragt.
+        self.app.destroy()
+        self.app = self.gui.App()
+        self.app.withdraw()
+        self.assertTrue(self.wait_for(lambda: bool(self.app.frames)))
+        self.ruhe()
+        self.app._add_paths([self.dir / "getrennt.jpg", self.photo("d.jpg")])
+        fragen.clear()
+        self.assertEqual(self.senden().count("Sent "), 1)
+        self.assertEqual(len(fragen), 1)
+
+    def test_abbruch_mitten_im_foto_fragt_vor_dem_naechsten_senden(self) -> None:
+        self.koppeln()
+        self.app._add_paths([self.photo("a.jpg"), self.photo("haengt.jpg")])
+        self.app._start_send()
+        self.assertTrue(self.wait_for(lambda: "Sent " in self.app.log.get("1.0", "end")))
+        self.app._cancel()
+        self.assertTrue(self.wait_for(lambda: not self.app.busy))
+        self.assertEqual(self.dateinamen(), ["haengt.jpg"])
+        fragen: list[str] = []
+        self.gui.messagebox.askyesno = lambda _t, text, **k: bool(fragen.append(text))
+        self.assertEqual(self.senden().count("Sent "), 0)
+        self.assertIn("haengt.jpg", fragen[0])
+
+    def test_halbes_emoji_im_dateinamen(self) -> None:
+        self.koppeln()
+        namen = ["a.jpg", "Strand \ud83c.jpg", "b.jpg"]
+        self.app._add_paths([self.photo_als(name) for name in namen])
+        gezeigt = self.dialoge()
+        self.assertEqual(self.senden().count("Sent "), 3)
+        self.assertEqual([title for title, _ in gezeigt], ["Gesendet"])
+        self.assertEqual(self.dateinamen(), [])
+        history = self.gui.SentHistory()
+        self.assertEqual(sorted(e["name"] for e in history._frames["0xabc123"].values()), sorted(namen))
+        self.app.settings["last_dir"] = "C:\\Strand \ud83c"
+        self.app.settings.save()
+        self.assertEqual(self.gui.Settings()["last_dir"], "C:\\Strand \ud83c")
+
+    def photo_als(self, name: str) -> Path:
+        """Wie photo(), auch für Namen, die sich nicht als UTF-8 schreiben lassen."""
+        path = self.dir / name
+        self.photo(f"tmp{name!a}.jpg".replace("\\", "").replace("'", "")).replace(path)
+        return path
+
+    def test_nicht_speicherbares_protokoll_aendert_nichts_am_versand(self) -> None:
+        self.koppeln()
+        self.app._add_paths([self.photo("a.jpg"), self.photo("b.jpg")])
+        gezeigt = self.dialoge()
+        with mock.patch("frameo_uploader.history.os.replace", side_effect=RuntimeError("gesperrt")):
+            self.assertEqual(self.senden().count("Sent "), 2)
+        titel, text = gezeigt[-1]
+        self.assertEqual(titel, "Gesendet")
+        self.assertIn("2 Datei(en) wurden an den Rahmen übertragen", text)
+        self.assertIn("sent.json", text)
+        self.assertEqual(self.dateinamen(), [])
+        self.app.history.save()  # beim nächsten Mal klappt es
+        self.assertEqual(self.gui.SentHistory().count("0xabc123"), 2)
 
     def test_ohne_pillow_startet_das_programm_nicht(self) -> None:
         meldungen: list[str] = []
@@ -329,6 +485,62 @@ class GuiFlowTests(unittest.TestCase):
             self.assertTrue(self.wait_for(lambda: not self.app.busy, timeout=30))
         self.assertEqual(self.dateinamen(), ["0.jpg", "2.jpg", "4.jpg"])
 
+    def test_abgleich_vergleicht_nicht_mit_uebersprungenen(self) -> None:
+        # a ähnelt einem gesendeten Bild, b nur a: b muss mit.
+        from frameo_uploader.history import Fingerprint
+
+        self.koppeln()
+        ordner = self.dir / "serie"
+        ordner.mkdir()
+        for name in ("a", "b", "b2"):
+            self.photo(f"serie/{name}.jpg", size=(60, 40))
+        self.app.history.mark_sent("0xabc123", Fingerprint("gesendet", 0b0000), "gesendet.jpg")
+        self.gui.filedialog.askdirectory = lambda *a, **k: str(ordner)
+        hashes = {"a": 0b0011, "b": 0b1111, "b2": 0b1111}
+        with mock.patch.object(
+            self.app.history, "fingerprint", lambda path: Fingerprint(path.name, hashes[path.stem])
+        ):
+            self.app._sync_folder()
+            self.assertTrue(self.wait_for(lambda: not self.app.busy, timeout=30))
+        self.assertEqual(self.dateinamen(), ["b.jpg"])
+
+    def test_rahmenwechsel_waehrend_des_sendens_gesperrt(self) -> None:
+        self.koppeln()
+        self.app._add_paths([self.photo(f"s{i}.jpg", size=(200, 150)) for i in range(8)])
+        self.app._start_send()
+        self.app.paired_list.selection_set(1)
+        self.app._on_paired_select()
+        self.assertEqual(self.app.frame_var.get(), "Wohnzimmer")
+        self.assertIsNotNone(self.app.frame_info)
+        self.assertTrue(self.wait_for(lambda: not self.app.busy, timeout=30))
+        self.app._on_paired_select()
+        self.assertEqual(self.app.frame_var.get(), "Küche")
+        self.ruhe()
+
+    def test_groesse_nur_in_sinnvollen_grenzen(self) -> None:
+        self.koppeln()
+        for eingabe, erwartet in (("19", 480), ("12801920", 5120), ("480", 480), ("0", 0), ("", 0), ("-5", 0)):
+            with self.subTest(eingabe):
+                self.app.max_side_var.set(eingabe)
+                self.app._on_max_side()
+                self.assertEqual(self.app.settings["max_side"], erwartet)
+                self.assertEqual(self.app.max_side_var.get(), str(erwartet or 1280))
+
+    def test_antwort_des_rahmens_stoert_die_eingabe_nicht(self) -> None:
+        self.koppeln()
+        call = self.app.tk.call
+        spin = str(self.app.max_side_spin)
+        with mock.patch.object(self.app, "tk", wraps=self.app.tk) as tk:
+            tk.call = lambda *args: spin if args == ("focus",) else call(*args)
+            for getippt in ("", "19"):  # gerade geleert, dann mitten in „1920“
+                self.app.max_side_var.set(getippt)
+                self.app._info_loaded("Wohnzimmer", self.app.frame_info)
+                self.assertEqual(self.app.max_side_var.get(), getippt)
+                self.assertEqual(self.app.settings["max_side"], 0)
+        self.app.max_side_var.set("1920")
+        self.app._on_max_side()  # Feld verlassen
+        self.assertEqual(self.app.settings["max_side"], 1920)
+
     def test_grund_bei_nicht_erreichbarem_rahmen(self) -> None:
         self.koppeln()
         fehler = self.gui.eng.EngineError("Fehler der Übertragungs-Engine:\nirgendwas Neues")
@@ -389,6 +601,7 @@ class GuiFlowTests(unittest.TestCase):
         with mock.patch.object(self.gui.WorkArea, "prepare", merken):
             self.assertEqual([size for _p, size in self.usb_kopie()], [(1920, 1440)])
         self.assertEqual(qualitaet, [70])
+        self.app._add_paths([self.dir / "gross.jpg"])  # Kopiertes verlässt die Liste
         self.app.optimize_var.set(False)
         self.assertEqual([size for _p, size in self.usb_kopie()], [(4000, 3000)])
 
@@ -409,6 +622,23 @@ class GuiFlowTests(unittest.TestCase):
         self.koppeln()
         self.assertEqual(self.app.engine.client_name(), "Mama")
 
+    def test_absendername_bleibt_wenn_die_rahmenliste_fehlt(self) -> None:
+        self.app.name_var.set("Papa")
+        self.koppeln()
+        self.app.destroy()
+        fehler = self.gui.eng.EngineError("Zeitüberschreitung")
+        with mock.patch.object(self.gui.eng.Engine, "frames", side_effect=fehler):
+            self.app = self.gui.App()
+            self.app.withdraw()
+            self.pump(0.6)
+            self.ruhe()
+            self.assertEqual(self.app.frames, [])
+            self.app.code_var.set("12345678")
+            self.app._start_pair()
+            self.assertTrue(self.wait_for(lambda: not self.app.busy))
+            self.ruhe()
+        self.assertEqual(self.app.engine.client_name(), "Papa")
+
     def test_erste_kopplung_setzt_den_angezeigten_namen(self) -> None:
         self.koppeln()
         self.assertEqual(self.app.engine.client_name(), "Windows-PC")
@@ -425,6 +655,62 @@ class GuiFlowTests(unittest.TestCase):
         self.pump(0.6)
         self.assertEqual(self.app._target_side(), 1600)
         self.assertEqual(self.app.caption_var.get(), "Hallo")
+
+    def neustart_mit(self, einstellungen: str) -> None:
+        """Startet das Programm mit dieser settings.json neu."""
+        self.app.destroy()
+        (self.dir / "appdata" / "frameo-uploader" / "settings.json").write_text(
+            einstellungen, encoding="utf-8"
+        )
+        self.app = self.gui.App()
+        self.app.withdraw()
+        self.pump(0.4)
+
+    def test_altwert_1280_wird_einmalig_zurueckgesetzt(self) -> None:
+        self.neustart_mit('{"max_side": 1280, "caption": "Hallo"}')
+        self.assertEqual(self.app.settings["max_side"], 0)
+        self.assertEqual(self.app.caption_var.get(), "Hallo")
+        self.assertIn("1280 wurde einmalig auf automatisch", self.app.log.get("1.0", "end"))
+
+        # Danach bewusst eingetragen: gilt weiter, auch nach mehreren Neustarts.
+        self.app.settings["max_side"] = 1280
+        for _ in range(2):
+            self.app.destroy()
+            self.app = self.gui.App()
+            self.app.withdraw()
+            self.assertEqual(self.app.settings["max_side"], 1280)
+            self.assertNotIn("einmalig", self.app.log.get("1.0", "end"))
+
+    def test_andere_altwerte_bleiben(self) -> None:
+        for alt, neu in (("1281", 1281), ("0", 0), ("1920.0", 1920), ("19", 480), ("99999", 5120)):
+            with self.subTest(alt):
+                self.neustart_mit('{"max_side": %s}' % alt)
+                self.assertEqual(self.app.settings["max_side"], neu)
+
+    def test_ungueltige_einstellungen_verhindern_den_start_nicht(self) -> None:
+        self.neustart_mit(
+            '{"max_side": "auto", "quality": 500, "optimize": "ja", "frame": 7, "fit": null, '
+            '"caption": ["x"], "last_dir": {}, "format": "neu"}'
+        )
+        self.assertEqual(self.app.settings.values, self.gui.Settings.DEFAULTS)
+        for inhalt in ("[1, 2]", '{"max_side": true}', '{"max_side": NaN}', '{"max_side": 1e999}', "{kaputt"):
+            with self.subTest(inhalt):
+                self.neustart_mit(inhalt)
+                self.assertEqual(self.app.settings["max_side"], 0)
+
+    def test_lizenztexte_werden_angezeigt(self) -> None:
+        for _title, path in self.gui.license_files():
+            self.assertTrue(path.is_file(), path)
+        self.app._show_licenses()
+        window = [w for w in self.app.winfo_children() if w.winfo_class() == "Toplevel"][-1]
+        book = window.winfo_children()[0]
+        self.assertEqual(len(book.tabs()), 4)
+        inhalt = "".join(
+            book.nametowidget(tab).winfo_children()[-1].get("1.0", "end") for tab in book.tabs()
+        )
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", inhalt)
+        self.assertIn("opensdg", inhalt)
+        window.destroy()
 
     def test_ordner_abgleichen(self) -> None:
         from PIL import Image

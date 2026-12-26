@@ -21,6 +21,10 @@ Fingerabdrücke nach Pfad, Größe und Änderungszeit zwischengespeichert.
 Mehrere Fenster dürfen dieselbe Datei benutzen: vor dem Schreiben wird sie unter
 einer Sperre (``sent.lock``) neu gelesen und zusammengeführt. Eine beschädigte
 Datei wird nicht überschrieben, sondern als ``sent.defekt-….json`` aufgehoben.
+
+Riss die Verbindung ab, bevor der Rahmen ein Foto bestätigt hat, ist offen, ob es
+angekommen ist. Solche Fotos stehen getrennt unter ``unsure``: sie gelten nicht
+als gesendet, werden aber nur nach Rückfrage noch einmal geschickt.
 """
 
 from __future__ import annotations
@@ -139,6 +143,7 @@ class SentHistory:
         self.path = Path(path) if path else data_dir() / "sent.json"
         self._lock = threading.Lock()
         self._frames: dict[str, dict[str, dict]] = {}
+        self._unsure: dict[str, dict[str, dict]] = {}
         self._cache: dict[str, list] = {}
         self._dirty = False
         self.reload()
@@ -154,13 +159,15 @@ class SentHistory:
             return
         if not isinstance(stored, dict) or stored.get("version") != _VERSION:
             raise ValueError("unbekanntes Format")
-        frames = stored.get("frames")
         cache = stored.get("digests")
         with self._lock:
-            if isinstance(frames, dict):
+            for name, mine in (("frames", self._frames), ("unsure", self._unsure)):
+                frames = stored.get(name)
+                if not isinstance(frames, dict):
+                    continue
                 for key, entries in frames.items():
                     if isinstance(entries, dict):
-                        self._frames[key] = {**entries, **self._frames.get(key, {})}
+                        mine[key] = {**entries, **mine.get(key, {})}
             if isinstance(cache, dict):
                 valid = {k: v for k, v in cache.items() if isinstance(v, list) and len(v) == 4}
                 self._cache = {**valid, **self._cache}
@@ -224,12 +231,31 @@ class SentHistory:
             self._frames.setdefault(frame, {})[fp.sha] = entry
             self._dirty = True
 
-    def save(self) -> None:
+    def mark_unsure(self, frame: str, fp: Fingerprint, name: str) -> None:
+        """Merkt ein Foto, bei dem die Bestätigung des Rahmens ausblieb."""
+        entry = {"name": name, "sent": datetime.now().isoformat(timespec="seconds")}
+        with self._lock:
+            self._unsure.setdefault(frame, {})[fp.sha] = entry
+            self._dirty = True
+
+    def is_unsure(self, frame: str, fp: Fingerprint) -> bool:
+        """Ist offen, ob dieses Foto schon am Rahmen ist? Eine spätere
+        Bestätigung hebt das auf."""
+        with self._lock:
+            open_entry = self._unsure.get(frame, {}).get(fp.sha)
+            sent = self._frames.get(frame, {}).get(fp.sha)
+        if not isinstance(open_entry, dict):
+            return False
+        return not isinstance(sent, dict) or str(open_entry.get("sent")) > str(sent.get("sent"))
+
+    def save(self) -> bool:
         """Schreibt das Protokoll (atomar über eine temporäre Datei). Was andere
-        Fenster inzwischen gespeichert haben, bleibt erhalten."""
+        Fenster inzwischen gespeichert haben, bleibt erhalten. False, wenn es
+        nicht gelang: die Einträge bleiben dann für den nächsten Versuch im
+        Speicher. Löst nie eine Ausnahme aus – das Senden ist hier längst vorbei."""
         with self._lock:
             if not self._dirty:
-                return
+                return True
         tmp = self.path.with_suffix(".tmp")
         try:
             with _file_lock(self.path.with_suffix(".lock")):
@@ -240,10 +266,15 @@ class SentHistory:
                     os.replace(self.path, self.path.with_name(f"{self.path.stem}.defekt-{stamp}.json"))
                 with self._lock:
                     data = {"version": _VERSION, "frames": self._frames, "digests": self._cache}
-                    text = json.dumps(data, indent=1, ensure_ascii=False)
+                    if self._unsure:
+                        data["unsure"] = self._unsure
+                    # Nur ASCII: ein Dateiname mit halbem Emoji ist kein gültiges UTF-8.
+                    text = json.dumps(data, indent=1)
                     self._dirty = False
                 tmp.write_text(text, encoding="utf-8")
                 os.replace(tmp, self.path)
-        except OSError:
+        except Exception:
             with self._lock:
                 self._dirty = True
+            return False
+        return True

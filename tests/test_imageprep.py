@@ -219,6 +219,34 @@ class FormatTests(unittest.TestCase):
                     self.assertAlmostEqual(value, 30000 / 257, delta=3)
 
 
+    def test_farbpalette_wird_geglaettet(self) -> None:
+        from PIL import ImageDraw
+
+        im = Image.new("RGB", (1000, 1000), "white")
+        draw = ImageDraw.Draw(im)
+        for x in range(0, 1000, 7):
+            draw.line((x, 0, x + 150, 1000), fill="black")
+        im.quantize(16).save(self.dir / "palette.png")
+        im.convert("L").quantize(16).save(self.dir / "durchsichtig.png", transparency=0)
+        im.convert("1").save(self.dir / "schwarzweiss.png")
+        for name in ("palette.png", "durchsichtig.png", "schwarzweiss.png"):
+            with self.subTest(name), Image.open(self._prepare(self.dir / name, max_side=250).path) as check:
+                histogram = check.convert("L").histogram()
+                self.assertGreater(sum(histogram[16:240]), 250 * 250 * 0.2)
+
+    def test_halbes_emoji_im_namen(self) -> None:
+        source = self.dir / "Strand \ud83c.png"
+        Image.new("RGB", (60, 40)).save(source)
+        name = self._prepare(source).path.name
+        name.encode("utf-8")  # lässt sich an andere Programme weitergeben
+        self.assertTrue(name.startswith("Strand "))
+
+    def test_datei_verschwindet_waehrend_der_vorbereitung(self) -> None:
+        source = self.dir / "weg.jpg"
+        with mock.patch.object(imageprep, "file_problem", return_value=""):
+            self.assertEqual(self._prepare(source).error, "Datei nicht gefunden")
+
+
 def _jpeg_with_private_exif(path: Path, size=(800, 600), orientation: int = 6) -> None:
     """JPEG mit Standort, Seriennummer, Fotograf und Aufnahmedatum (wie vom Handy)."""
     exif = Image.Exif()
@@ -410,6 +438,158 @@ class PrivacyTests(unittest.TestCase):
             result = area.prepare([source], max_side=1000)[0]
             expected = datetime(2021, 5, 4, 10, 20, 30).timestamp()
             self.assertAlmostEqual(os.path.getmtime(result.path), expected, delta=2)
+
+    # Was nicht auf den Rahmen gehört: (Verzeichnis, Feld, Wert).
+    PRIVAT = (
+        (0, 0x010E, "Bei Oma, Musterweg 1"),              # ImageDescription
+        (0, 0x013C, "PC von Mustermann"),                 # HostComputer
+        (0, 0x9C9B, "Titel Mustermann".encode("utf-16-le")),
+        (0, 0x9C9C, "Kommentar Mustermann".encode("utf-16-le")),
+        (0, 0x9C9E, "Stichwort Mustermann".encode("utf-16-le")),
+        (0, 0x9C9F, "Betreff Mustermann".encode("utf-16-le")),
+        (0, 0xFDE8, "Eigenes Feld Mustermann"),           # unbekanntes Feld
+        (0x8769, 0x9286, b"ASCII\x00\x00\x00Kommentar Musterweg"),  # UserComment
+        (0x8769, 0xA437, "Fotograf Mustermann"),          # Photographer (Exif 3.0)
+        (0x8769, 0x927C, b"MakerNote Mustermann"),
+    )
+    TEXTE = (b"Muster", "Muster".encode("utf-16-le"))
+
+    def _exif(self, *private) -> Image.Exif:
+        """Harmlose Aufnahmedaten, dazu die angegebenen privaten Felder."""
+        exif = Image.Exif()
+        exif[0x010F], exif[0x0110], exif[0x0112] = "Marke", "Kamera X", 6
+        exif.get_ifd(0x8769).update({
+            0x829A: 0.01, 0x8827: 200, 36867: "2021:05:04 10:20:30", 0x9011: "+02:00", 0xA434: "Objektiv",
+        })
+        for ifd, tag, value in private:
+            if ifd:
+                exif.get_ifd(ifd)[tag] = value
+            else:
+                exif[tag] = value
+        return exif
+
+    def test_nur_erlaubte_angaben_bleiben(self) -> None:
+        taken = datetime(2021, 5, 4, 10, 20, 30).timestamp()
+        for feld in self.PRIVAT:  # einzeln: auch ein einziges Feld muss auffallen
+            source = self.dir / f"feld{feld[1]:x}.jpg"
+            Image.effect_noise((400, 300), 60).convert("RGB").save(source, exif=self._exif(feld))
+            os.utime(source, (taken, taken))
+            original = source.read_bytes()
+            self.assertTrue(any(text in original for text in self.TEXTE))
+            for max_side in (200, 1280):
+                with self.subTest(feld=hex(feld[1]), max_side=max_side), WorkArea() as area:
+                    result = area.prepare([source], max_side=max_side)[0]
+                    data = result.path.read_bytes()
+                    for text in self.TEXTE:
+                        self.assertNotIn(text, data)
+                    with Image.open(result.path) as check:
+                        tags = check.getexif()
+                        sub = tags.get_ifd(0x8769)
+                    self.assertEqual((tags[0x010F], tags[0x0110]), ("Marke", "Kamera X"))
+                    self.assertEqual(sub[36867], "2021:05:04 10:20:30")
+                    self.assertEqual((sub[0x9011], sub[0x8827], sub[0xA434]), ("+02:00", 200, "Objektiv"))
+                    self.assertAlmostEqual(os.path.getmtime(result.path), taken, delta=2)
+                    if max_side == 1280:
+                        self.assertIn("ohne Standort", result.note)
+                        self.assertEqual(tags[0x0112], 6)
+                        self.assertEqual(_scan_data(data), _scan_data(original))
+
+    def test_bereinigtes_foto_gilt_als_sauber(self) -> None:
+        source = self.dir / "privat.jpg"
+        Image.new("RGB", (400, 300)).save(source, exif=self._exif(*self.PRIVAT))
+        with WorkArea() as area:
+            first = area.prepare([source])[0]
+            second = area.prepare([first.path])[0]
+            self.assertEqual(second.path, first.path)
+            self.assertEqual(second.note, "unverändert")
+
+    def test_vorschaubilder_entfallen(self) -> None:
+        # Vorschaubilder zeigen evtl. den ursprünglichen, nicht zugeschnittenen Ausschnitt.
+        source = self.dir / "vorschau.jpg"
+        Image.new("RGB", (400, 300)).save(source)
+        data = source.read_bytes()
+        self.assertEqual(data[2:4], b"\xff\xe0")
+        rest = data[4 + int.from_bytes(data[4:6], "big"):]
+        jfif = data[6:18]
+        vorschau = b"VORSCHAU" * 6  # 4 × 4 Pixel RGB
+        # EXIF: leeres IFD0, dahinter ein zweites Verzeichnis (IFD1) mit Vorschau.
+        exif = (b"Exif\x00\x00II*\x00\x08\x00\x00\x00"
+                + b"\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00" + b"\x1a\x00\x00\x00"
+                + b"\x02\x00\x01\x02\x04\x00\x01\x00\x00\x00\x38\x00\x00\x00"
+                + b"\x02\x02\x04\x00\x01\x00\x00\x00\x30\x00\x00\x00" + b"\x00\x00\x00\x00" + vorschau)
+        varianten = {
+            "JFIF": self._segment(0xE0, jfif + b"\x04\x04" + vorschau),
+            "JFXX": self._segment(0xE0, jfif + b"\x00\x00") + self._segment(0xE0, b"JFXX\x00\x13\x04\x04" + vorschau),
+            "EXIF": self._segment(0xE0, jfif + b"\x00\x00") + self._segment(0xE1, exif),
+        }
+        for name, head in varianten.items():
+            source.write_bytes(b"\xff\xd8" + head + rest)
+            with self.subTest(name), WorkArea() as area:
+                cleaned = area.prepare([source])[0].path.read_bytes()
+                self.assertNotIn(b"VORSCHAU", cleaned)
+                self.assertEqual(_scan_data(cleaned), _scan_data(data))
+
+    def test_fremde_segmente_entfallen(self) -> None:
+        source = self.dir / "ciff.jpg"
+        Image.new("RGB", (400, 300)).save(source)
+        data = source.read_bytes()
+        for marker, payload in (
+            (0xE0, b"II\x1a\x00\x00\x00HEAPJPGMMax Mustermann"),  # Canon CIFF
+            (0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x01Mustermann"),
+        ):
+            source.write_bytes(data[:20] + self._segment(marker, payload) + data[20:])
+            with self.subTest(hex(marker)), WorkArea() as area:
+                result = area.prepare([source])[0]
+                self.assertNotIn(b"Mustermann", result.path.read_bytes())
+                with Image.open(result.path) as check, Image.open(source) as before:
+                    self.assertEqual(check.convert("RGB").tobytes(), before.convert("RGB").tobytes())
+
+    def test_ausrichtung_aus_xmp_bleibt(self) -> None:
+        source = self.dir / "xmp.jpg"
+        Image.new("RGB", (400, 300)).save(source)
+        data = source.read_bytes()
+        xmp = b'http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta><rdf tiff:Orientation="6"/></x:xmpmeta>'
+        source.write_bytes(data[:20] + self._segment(0xE1, xmp) + data[20:])
+        with WorkArea() as area:
+            result = area.prepare([source])[0]
+            self.assertNotIn(b"xmpmeta", result.path.read_bytes())
+            with Image.open(result.path) as check:
+                self.assertEqual(check.getexif().get(0x0112), 6)
+
+    def test_andere_formate_ohne_persoenliche_texte(self) -> None:
+        from PIL import PngImagePlugin
+
+        im = Image.effect_noise((400, 300), 60).convert("RGB")
+        text = PngImagePlugin.PngInfo()
+        text.add_text("Author", "Max Mustermann")
+        text.add_itxt("XML:com.adobe.xmp", "<x>Mustermann</x>")
+        exif = self._exif(*self.PRIVAT)
+        im.save(self.dir / "a.png", pnginfo=text, exif=exif)
+        im.save(self.dir / "b.webp", exif=exif, xmp=b"<x>Mustermann</x>")
+        im.convert("P").save(self.dir / "c.gif", comment=b"Max Mustermann")
+        im.save(self.dir / "d.tif", tiffinfo={270: "Bei Oma, Musterweg 1", 315: "Mustermann", 700: b"Mustermann"})
+        for source in sorted(self.dir.iterdir()):
+            self.assertTrue(any(text in source.read_bytes() for text in self.TEXTE), source.name)
+            for max_side in (200, None):
+                with self.subTest(source.name, max_side=max_side), WorkArea() as area:
+                    result = area.prepare([source], max_side=max_side)[0]
+                    self.assertFalse(result.unclean)
+                    for text in self.TEXTE:
+                        self.assertNotIn(text, result.path.read_bytes())
+
+    def test_nicht_schreibbare_angaben(self) -> None:
+        # Lässt sich der EXIF-Block nicht neu schreiben, bleibt das Bild richtig
+        # gedreht und behält das Datum; das Original geht nicht hinaus.
+        source = self.dir / "seltsam.jpg"
+        Image.new("RGB", (400, 300)).save(source, exif=self._exif(*self.PRIVAT))
+        with mock.patch.object(imageprep, "_clean_exif", side_effect=ValueError), WorkArea() as area:
+            result = area.prepare([source])[0]
+            self.assertFalse(result.unclean)
+            self.assertNotEqual(result.path, source)
+            with Image.open(result.path) as check:
+                self.assertEqual(check.size, (300, 400))
+            taken = datetime(2021, 5, 4, 10, 20, 30).timestamp()
+            self.assertAlmostEqual(os.path.getmtime(result.path), taken, delta=2)
 
     def test_abbruch(self) -> None:
         source = self.dir / "a.jpg"

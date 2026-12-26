@@ -161,6 +161,38 @@ class SentHistoryTests(unittest.TestCase):
         self.assertEqual(history.find("0xabc", Fingerprint("sha1")).name, "a.jpg")
         self.assertFalse(history.find("0xabc", Fingerprint("andere", 5)).exact)
 
+    def test_halbes_emoji_im_namen(self) -> None:
+        history = SentHistory(self.file)
+        history.mark_sent("rahmen", Fingerprint("a"), "Strand \ud83c.jpg")
+        self.assertTrue(history.save())
+        wieder = SentHistory(self.file)
+        self.assertEqual(wieder.find("rahmen", Fingerprint("a")).name, "Strand \ud83c.jpg")
+
+    def test_speicherfehler_wird_gemeldet_und_nachgeholt(self) -> None:
+        history = SentHistory(self.file)
+        history.mark_sent("rahmen", Fingerprint("a"), "a.jpg")
+        for fehler in (OSError("voll"), RuntimeError("unerwartet")):
+            with mock.patch("frameo_uploader.history.os.replace", side_effect=fehler):
+                self.assertFalse(history.save())
+        self.assertTrue(history.save())
+        self.assertEqual(SentHistory(self.file).count("rahmen"), 1)
+
+    def test_offene_fotos(self) -> None:
+        history = SentHistory(self.file)
+        fp = Fingerprint("a", 5)
+        self.assertFalse(history.is_unsure("rahmen", fp))
+        history.mark_unsure("rahmen", fp, "a.jpg")
+        history.save()
+        wieder = SentHistory(self.file)
+        self.assertTrue(wieder.is_unsure("rahmen", fp))
+        self.assertFalse(wieder.is_unsure("anderer", fp))
+        self.assertIsNone(wieder.find("rahmen", fp))  # gilt nicht als gesendet
+        wieder.mark_sent("rahmen", fp, "a.jpg", 7)
+        wieder.save()
+        # Die Bestätigung gilt auch für ein Fenster, das nur „offen“ kannte.
+        history.reload()
+        self.assertFalse(history.is_unsure("rahmen", fp))
+
     def test_cache_erkennt_geaenderte_datei(self) -> None:
         history = SentHistory(self.file)
         bild = motiv(self.dir / "bild.jpg", seed=6)
