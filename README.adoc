@@ -208,6 +208,8 @@ Alternativ `Frameo Uploader.cmd` doppelklicken (startet ohne Konsolenfenster).
 . Code eintragen, optional den Namen ändern (erscheint später am Rahmen als
   Absender, Standard: `Windows-PC`), dann *Koppeln*. Der Name gilt für alle
   gekoppelten Rahmen; bei weiteren Kopplungen steht der bisherige schon im Feld.
+  Steht dort ein Name wie `+PC\Konto@PC+`, hat ihn die Engine selbst gebildet: einfach
+  überschreiben und noch einmal koppeln.
 . Nach ein paar Sekunden: „Der Rahmen ist jetzt mit diesem PC verbunden.“
 
 Die Kopplung gilt dauerhaft und für alle Fotos. Der Rahmen muss dabei
@@ -223,7 +225,8 @@ kann wie dieser PC Fotos senden. Sicher aufbewahren (siehe
 . Reiter *Senden*, oben den Rahmen wählen (bei nur einem Rahmen automatisch).
 . *Bilder hinzufügen …*, *Ordner …* oder Dateien aus dem Explorer in die Liste
   ziehen (Drag & Drop, wenn `tkinterdnd2` installiert bzw. in der EXE enthalten
-  ist).
+  ist). Unterordner werden mit durchsucht, verknüpfte Ordner (Junctions,
+  symbolische Links) darin nicht.
 . Optionen:
    * *Für den Rahmen optimieren* – verkleinert auf die lange Kante des Rahmens
      (Feld wird nach dem Verbindungstest automatisch gefüllt; ohne bekannten
@@ -244,8 +247,12 @@ trotzdem hinaus.
 
 Reißt die Verbindung mitten in einem Foto ab (oder wird abgebrochen), ist offen, ob
 dieses eine Foto noch angekommen ist. Das Programm nennt es und fragt beim nächsten
-Senden, ob es noch einmal hinaus soll – am besten vorher am Rahmen nachsehen. Mit *Ja*
-kommt es zuletzt an die Reihe, damit es die übrigen nicht aufhält.
+Senden danach – am besten vorher am Rahmen nachsehen:
+
+* *Ja, schon da* – gilt als gesendet und verschwindet aus der Liste.
+* *Nein, noch einmal übertragen* – kommt zuletzt an die Reihe, damit es die übrigen
+  nicht aufhält.
+* *Weiß nicht, jetzt auslassen* – bleibt in der Liste, die übrigen gehen hinaus.
 
 TIP: Ein Rahmen im selben WLAN wird direkt erreicht und ist deutlich schneller
 als der Weg über das Relay.
@@ -259,7 +266,8 @@ gewohnt *Fotos senden*.
 
 Der Rahmen selbst liefert keine Dateinamen oder Prüfsummen, deshalb führt das
 Programm ein eigenes *Sende-Protokoll* (`%APPDATA%\frameo-uploader\sent.json`).
-Jede erfolgreich gesendete Datei wird dort mit zwei Fingerabdrücken vermerkt:
+Es wird auch während des Sendens etwa alle zehn Sekunden gespeichert. Jede
+erfolgreich gesendete Datei wird dort mit zwei Fingerabdrücken vermerkt:
 
 * *Datei-Hash* (SHA-256) – erkennt dieselbe Datei, auch umbenannt oder
   verschoben.
@@ -296,13 +304,14 @@ Nur für Modelle, die den offiziellen Computer-Import anbieten:
 
 Als kopiert gilt eine Datei erst, wenn sie im `DCIM`-Ordner in voller Größe liegt;
 sie verschwindet dann aus der Liste. Steht im Protokoll `UNSURE`, kann sie dort
-liegen, ist aber nicht als vollständig bestätigt – bei Geräten, die keine Dateigrößen
-nennen, gilt das für jede Datei. Dann bitte am Rahmen oder im Explorer nachsehen;
+liegen, ist aber nicht als vollständig bestätigt, etwa weil das Kabel gezogen wurde –
+bei Geräten, die keine Dateigrößen nennen, gilt das für jede Datei. Dann bitte am Rahmen oder im Explorer nachsehen;
 bevor das Programm eine solche Datei noch einmal kopiert, fragt es nach.
 
 *Abbrechen* beendet auch eine laufende Kopie. Die Originale bleiben unverändert, am
 Rahmen kann eine unvollständige Datei zurückbleiben. Kommt nichts mehr an, gibt das
-Programm von selbst auf.
+Programm von selbst auf. Wird das Fenster während einer Übertragung geschlossen,
+fragt das Programm vorher nach.
 
 Der Modus nutzt MTP über die Windows-Shell; manche Rahmen zeigen sich nur als
 Laufwerk oder gar nicht. Dann hilft der Netzwerk-Weg.

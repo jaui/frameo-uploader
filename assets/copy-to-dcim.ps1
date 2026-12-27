@@ -3,6 +3,8 @@
 # das Shell-Objekt. Der Aufruf ist asynchron; das Skript wartet, bis alle
 # Dateien im Zielordner vollständig sind (Name und Größe stimmen, die Quelle
 # wird nicht mehr gelesen) – endet es früher, bricht die Shell-Kopie ab.
+# Nachgesehen wird auch schon zwischen den Übergaben: wird das Kabel gezogen oder
+# abgebrochen, steht so fest, was bereits angekommen ist.
 #
 # Nicht jedes Gerät nennt Dateigrößen. Ohne Größe lässt sich nicht sagen, ob
 # eine Datei vollständig ist; sie wird dann als UNSURE gemeldet, sobald die
@@ -31,7 +33,8 @@
 #
 # Ausgabe (tab-getrennt, Index = Zeile in ListFile ab 0):
 #   QUEUED  <i> <zielname>     RENAMED <i> <zielname>
-#   COPIED  <i> <zielname>     FAILED  <i> <zielname>
+#   COPIED  <i> <zielname>
+#   FAILED  <i> <zielname>     (gar nicht erst an die Shell übergeben)
 #   SEEN    <i> <zielname>     (im Ziel aufgetaucht, noch nicht fertig)
 #   UNSURE  <i> <zielname>     (evtl. im Ziel, aber nicht als vollständig bestätigt)
 #   MISSING <i> <pfad>         ERROR   <meldung>
@@ -75,6 +78,16 @@ function Test-SourceFree([string]$path) {
 
 function Test-Stop { return $StopFile -and (Test-Path -LiteralPath $StopFile) }
 
+function Test-Device {
+    try { return $null -ne $shell.NameSpace($DcimPath) } catch { return $false }
+}
+
+function Test-HiddenItem([string]$name) {
+    # Items() zeigt versteckte Dateien nicht, CopyHere würde sie überschreiben.
+    if (-not $canParse) { return $false }
+    try { return $null -ne $dest.ParseName($name) } catch { return $false }
+}
+
 # Trägt bei allen offenen Einträgen ein, wie viele Bytes im Ziel liegen
 # (-1 = noch nicht sichtbar, 0 = Größe unbekannt).
 function Update-Arrival {
@@ -101,11 +114,50 @@ function Update-Arrival {
     }
 }
 
+# Sieht im Ziel nach und meldet, was sich ergeben hat. Als aufgegeben (UNSURE)
+# gilt eine Datei nur mit $giveUp: solange noch Dateien übergeben werden, kann
+# sie einfach noch nicht an der Reihe gewesen sein.
+function Update-State([bool]$giveUp) {
+    $start = $clock.Elapsed.TotalSeconds
+    # Ein abgezogenes Gerät liefert einen leeren Ordner oder einen Fehler.
+    try { Update-Arrival } catch { foreach ($entry in $expected) { $entry.Arrived = [long]-1 } }
+    $now = $clock.Elapsed.TotalSeconds
+    $script:lastPoll = $now
+    $script:pollSeconds = $now - $start
+    foreach ($entry in $expected) {
+        if ($entry.Done) { continue }
+        if (-not $entry.Seen) {
+            if ($entry.Arrived -lt 0) { continue }
+            $entry.Seen = $true
+            Write-Output "SEEN`t$($entry.Index)`t$($entry.Name)"
+        }
+        # Die Quelle erst prüfen, wenn das Ziel sichtbar ist: dann hat die
+        # Shell sie schon geöffnet, und die Prüfung kommt ihr nicht dazwischen.
+        $entry.Free = Test-SourceFree $entry.Source
+        $entryState = "$($entry.Arrived) $($entry.Free)"
+        if ($entryState -ne $entry.State) {
+            $entry.State = $entryState; $entry.Since = $now; $entry.Polls = 0
+        }
+        $entry.Polls++
+        if (-not $entry.Free) { continue }
+        if ($entry.Arrived -gt 0 -and $entry.Arrived -eq $entry.Bytes) {
+            # Manche Geräte zeigen die volle Größe von Anfang an.
+            if ($entry.Polls -lt 3) { continue }
+            $result = 'COPIED'
+        }
+        elseif ($giveUp -and $now - $entry.Since -ge $SettleSeconds) { $result = 'UNSURE' }
+        else { continue }
+        $entry.Done = $true
+        Write-Output "$result`t$($entry.Index)`t$($entry.Name)"
+    }
+}
+
 # Namen, die schon belegt sind (auf dem Gerät oder in diesem Durchgang).
 # Nennt das Gerät den vollständigen Dateinamen nicht, kann im Anzeigenamen die
 # Endung fehlen: dann gilt schon der gleiche Name ohne Endung als belegt.
 $taken = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $takenBases = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$pollSeconds = $clock.Elapsed.TotalSeconds
 foreach ($item in @($dest.Items())) {
     $full = Read-ShellProperty $item 'System.FileName'
     if ($full) { [void]$taken.Add($full) }
@@ -114,6 +166,11 @@ foreach ($item in @($dest.Items())) {
         [void]$takenBases.Add($item.Name)
     }
 }
+# Nur nutzbar, wenn das Gerät nicht zu jedem beliebigen Namen etwas findet.
+$canParse = $true
+$canParse = -not (Test-HiddenItem ([guid]::NewGuid().ToString('N') + '.jpg'))
+$lastPoll = $clock.Elapsed.TotalSeconds
+$pollSeconds = $lastPoll - $pollSeconds  # so lange dauert ein Blick ins Ziel
 $staging = $StagingDir
 if (-not $staging) {
     $staging = Join-Path ([System.IO.Path]::GetTempPath()) ("frameo-dcim-" + [guid]::NewGuid().ToString("N"))
@@ -136,13 +193,17 @@ try {
         $target = $leaf
         $n = 2
         while ($taken.Contains($target) -or
-               $takenBases.Contains([System.IO.Path]::GetFileNameWithoutExtension($target))) {
+               $takenBases.Contains([System.IO.Path]::GetFileNameWithoutExtension($target)) -or
+               (Test-HiddenItem $target)) {
             $target = "{0}_{1}{2}" -f $base, $n, $ext
             $n++
         }
         [void]$taken.Add($target)
 
+        $queued = $false
         try {
+            # Kabel gezogen: was noch nicht übergeben ist, kommt sicher nicht an.
+            if (-not (Test-Device)) { throw 'Gerät nicht mehr da' }
             $src = $file
             if ($target -ne $leaf -or -not (Test-SourceFree $file)) {
                 # CopyHere übernimmt den Quellnamen; für einen neuen Namen wird
@@ -163,18 +224,26 @@ try {
             # Überschreiben ist ausgeschlossen, weil $target noch nicht existiert.
             # Vorher melden: hängt schon CopyHere, ist die Datei nicht verloren.
             Write-Output "QUEUED`t$i`t$target"
+            $queued = $true
             $dest.CopyHere($src, 0x14)
         }
         catch {
             # Eine einzelne Datei (verschwunden, gesperrt) hält den Rest nicht auf.
-            Write-Output "FAILED`t$i`t$target"
+            # Scheitert erst CopyHere, kann schon etwas im Ziel liegen.
+            if ($queued) { Write-Output "UNSURE`t$i`t$target" }
+            else { Write-Output "FAILED`t$i`t$target" }
             continue
         }
         [void]$expected.Add([pscustomobject]@{
             Index = $i; Name = $target; Base = [System.IO.Path]::GetFileNameWithoutExtension($target)
-            Source = $src; Bytes = $bytes; Arrived = [long]-1
+            Source = $src; Bytes = $bytes; Arrived = [long]-1; Free = $false
             Seen = $false; State = ''; Since = 0.0; Polls = 0; Done = $false
         })
+        # Bei vollen Ordnern dauert ein Blick ins Ziel lange: höchstens etwa ein
+        # Zehntel der Zeit darauf verwenden.
+        if ($clock.Elapsed.TotalSeconds - $lastPoll -ge [Math]::Max(0.4, 10 * $pollSeconds)) {
+            Update-State $false
+        }
     }
 
     # Auf die (asynchrone) Übernahme durch das Gerät warten. Die Frist beginnt
@@ -182,38 +251,22 @@ try {
     $state = ''
     $lastProgress = $clock.Elapsed.TotalSeconds
     $lastWait = $lastProgress
+    foreach ($entry in $expected) { $entry.Since = $lastProgress }
+    if ($lastProgress - $lastPoll -lt 0.4) { Start-Sleep -Milliseconds 400 }
     while ($true) {
-        # Ein abgezogenes Gerät liefert einen leeren Ordner oder einen Fehler.
-        try { Update-Arrival } catch { foreach ($entry in $expected) { $entry.Arrived = [long]-1 } }
+        Update-State $true
         $now = $clock.Elapsed.TotalSeconds
-        foreach ($entry in $expected) {
-            if ($entry.Done) { continue }
-            if (-not $entry.Seen) {
-                if ($entry.Arrived -lt 0) { continue }
-                $entry.Seen = $true
-                Write-Output "SEEN`t$($entry.Index)`t$($entry.Name)"
-            }
-            # Die Quelle erst prüfen, wenn das Ziel sichtbar ist: dann hat die
-            # Shell sie schon geöffnet, und die Prüfung kommt ihr nicht dazwischen.
-            $free = Test-SourceFree $entry.Source
-            $entryState = "$($entry.Arrived) $free"
-            if ($entryState -ne $entry.State) {
-                $entry.State = $entryState; $entry.Since = $now; $entry.Polls = 0
-            }
-            $entry.Polls++
-            if (-not $free) { continue }
-            if ($entry.Arrived -gt 0 -and $entry.Arrived -eq $entry.Bytes) {
-                # Manche Geräte zeigen die volle Größe von Anfang an.
-                if ($entry.Polls -lt 3) { continue }
-                $result = 'COPIED'
-            }
-            elseif ($now - $entry.Since -ge $SettleSeconds) { $result = 'UNSURE' }
-            else { continue }
-            $entry.Done = $true
-            Write-Output "$result`t$($entry.Index)`t$($entry.Name)"
-        }
         $open = @($expected | Where-Object { -not $_.Done })
-        if ($open.Count -eq 0 -or (Test-Stop)) { break }
+        if ($open.Count -eq 0) { break }
+        if (Test-Stop) {
+            # Abbruch: nur noch bestätigen, was dem Anschein nach fertig ist. Das
+            # aufrufende Programm wartet insgesamt fünf Sekunden (_STOP_SECONDS).
+            $ready = @($open | Where-Object { $_.Free -and $_.Arrived -gt 0 -and $_.Arrived -eq $_.Bytes })
+            $waited = ((Get-Date) - (Get-Item -LiteralPath $StopFile).LastWriteTime).TotalSeconds
+            if ($ready.Count -eq 0 -or $waited + $pollSeconds -ge 3) { break }
+            Start-Sleep -Milliseconds 400
+            continue
+        }
 
         $newState = ($open | ForEach-Object { "$($_.Index):$($_.Arrived)" }) -join ' '
         if ($newState -ne $state) { $state = $newState; $lastProgress = $now }
@@ -231,11 +284,9 @@ try {
         Start-Sleep -Milliseconds 400
     }
 
-    foreach ($entry in $open) {
-        # Liest die Shell die Quelle gerade, kann im Ziel schon ein Teil liegen.
-        if ($entry.Seen -or -not (Test-SourceFree $entry.Source)) { Write-Output "UNSURE`t$($entry.Index)`t$($entry.Name)" }
-        else { Write-Output "FAILED`t$($entry.Index)`t$($entry.Name)" }
-    }
+    # Übergeben, aber nicht bestätigt: auch wenn nichts zu sehen war (Kabel
+    # gezogen), kann die Datei angekommen sein.
+    foreach ($entry in $open) { Write-Output "UNSURE`t$($entry.Index)`t$($entry.Name)" }
 }
 finally {
     if (Test-Path -LiteralPath $staging) {

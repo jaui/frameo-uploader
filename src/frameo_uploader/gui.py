@@ -11,6 +11,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
+from tkinter.simpledialog import SimpleDialog
 
 from . import engine as eng
 from . import imageprep, usbdcim
@@ -51,6 +52,12 @@ COLOR_WARN_BG = "#fff7ed"
 COLOR_WARN_BORDER = "#fdba74"
 
 FONT = "Segoe UI"
+
+# So oft wird das Sende-Protokoll während des Sendens gespeichert (Sekunden).
+_AUTOSAVE_SECONDS = 10.0
+
+# Antworten auf die Frage nach evtl. schon übertragenen Dateien (_confirm_unsure).
+_ARRIVED, _AGAIN, _LEAVE_OUT = range(3)
 
 
 _HISTORY_WARNING = (
@@ -166,6 +173,7 @@ class App(_BaseWindow):
         # Per USB kopiert, aber nicht bestätigt: (DCIM-Ordner, Datei).
         self._usb_unsure: set[tuple[str, Path]] = set()
         self._cancel_event = threading.Event()
+        self._closing = threading.Event()
         self._busy_widgets: list = []
 
         self.q: queue.Queue = queue.Queue()
@@ -705,14 +713,14 @@ class App(_BaseWindow):
         self._set_busy(False)
         messagebox.showerror("Interner Fehler", message, parent=self)
 
-    def _ask(self, question) -> bool:
+    def _ask(self, question):
         """(Worker) Lässt ``question`` auf dem Tk-Thread fragen und wartet auf
         die Antwort. Wird währenddessen abgebrochen: :class:`Cancelled`."""
         answer: queue.Queue = queue.Queue()
         self._post("call", lambda: answer.put(question()))
         while True:
             try:
-                return bool(answer.get(timeout=0.2))
+                return answer.get(timeout=0.2)
             except queue.Empty:
                 if self._cancel_event.is_set():
                     raise Cancelled() from None
@@ -987,7 +995,7 @@ class App(_BaseWindow):
             present: list = []  # (Fingerabdruck, Name) der zu merkenden Bilder
             known = duplicates = failed = 0
             try:
-                found = collect_files([folder])
+                found = collect_files([folder], stop=stop)
                 files = [f for f in found if not is_video(f)]
                 if len(found) > len(files):
                     self._post("log", f"  {len(found) - len(files)} Video(s) nicht berücksichtigt (nur Fotos).")
@@ -1063,8 +1071,8 @@ class App(_BaseWindow):
             self._post("status", "Abgleich abgebrochen.")
             self._log("✖ Abgleich abgebrochen.")
             return
-        for file in new:
-            self.files.append(file)
+        listed = {str(f).lower() for f in self.files}  # evtl. inzwischen ergänzt
+        self.files += [file for file in new if str(file).lower() not in listed]
         self._refresh_files_summary()
         parts = []
         if marked:
@@ -1085,7 +1093,28 @@ class App(_BaseWindow):
 
     def _add_paths(self, paths) -> None:
         skipped: list[Path] = []
-        new_files = collect_files(paths, skipped)
+        if not any(Path(path).is_dir() for path in paths):
+            self._paths_found(collect_files(paths, skipped), skipped)
+            return
+        # Ein großer Ordner oder ein Netzlaufwerk darf das Fenster nicht
+        # einfrieren. Läuft auch neben einer Übertragung her, deshalb fängt
+        # work() alle Fehler selbst ab.
+        self._post("status", "Ordner wird durchsucht …")
+
+        def work() -> None:
+            try:
+                found = collect_files(paths, skipped, stop=self._closing.is_set)
+            except Cancelled:
+                return
+            except Exception as exc:
+                self._post("log", f"✖ Ordner nicht lesbar: {exc}")
+                self._post("status", "Ordner nicht lesbar – siehe Protokoll.")
+                return
+            self._post("call", lambda: self._paths_found(found, skipped))
+
+        self._background(work)
+
+    def _paths_found(self, new_files: list[Path], skipped: list[Path]) -> None:
         if skipped:
             names = ", ".join(p.name for p in skipped[:5]) + (" …" if len(skipped) > 5 else "")
             self._log(f"Nicht übernommen (kein unterstütztes Bild-/Videoformat): {names}")
@@ -1096,6 +1125,7 @@ class App(_BaseWindow):
                 parent=self,
             )
         if not new_files:
+            self._post("status", "Keine Datei hinzugefügt.")
             if not skipped:
                 messagebox.showinfo(
                     "Keine Bilder gefunden",
@@ -1217,11 +1247,13 @@ class App(_BaseWindow):
         return items
 
     def _without_unsure(
-        self, items: list[Prepared], prints: dict, key: str, skipped: list[str]
+        self, items: list[Prepared], prints: dict, key: str, skipped: list[str],
+        arrived: list[Path],
     ) -> list[Prepared]:
         """(Worker) Fotos, bei denen die Übertragung zuletzt abriss, können schon
         am Rahmen sein: nur nach Rückfrage noch einmal senden, und dann zuletzt –
-        liegt der Abriss am Foto selbst, kommen so wenigstens die übrigen an."""
+        liegt der Abriss am Foto selbst, kommen so wenigstens die übrigen an.
+        Was laut Benutzer dort ist, gilt als gesendet und steht dann in ``arrived``."""
         unsure = [
             item for item in items
             if prints.get(item.source) is not None and self.history.is_unsure(key, prints[item.source])
@@ -1229,20 +1261,36 @@ class App(_BaseWindow):
         if not unsure:
             return items
         rest = [item for item in items if item not in unsure]
-        if self._ask(lambda: self._confirm_unsure([item.source.name for item in unsure])):
+        answer = self._ask(lambda: self._confirm_unsure([item.source.name for item in unsure]))
+        if answer == _AGAIN:
             return rest + unsure
+        if answer == _ARRIVED:
+            for item in unsure:
+                self.history.mark_sent(key, prints[item.source], item.source.name)
+                arrived.append(item.source)
+            return rest
         skipped += [f"{item.source.name}: evtl. schon auf dem Rahmen" for item in unsure]
         return rest
 
-    def _confirm_unsure(self, names: list[str]) -> bool:
-        return messagebox.askyesno(
-            "Evtl. schon auf dem Rahmen",
+    def _confirm_unsure(self, names: list[str]) -> int:
+        """Antwort: _ARRIVED, _AGAIN oder _LEAVE_OUT. Eigene Beschriftungen, weil
+        „Ja/Nein/Abbrechen“ hier leicht falsch verstanden wird."""
+        text = (
             f"Bei {len(names)} Datei(en) blieb zuletzt die Bestätigung aus, dass sie "
             f"vollständig angekommen sind:\n\n{_bullets(names)}\n\n"
-            "Sie können trotzdem schon auf dem Rahmen sein – bitte dort nachsehen.\n"
-            "Noch einmal übertragen? „Nein“ lässt sie aus.",
-            icon="warning", default="no", parent=self,
+            "Bitte auf dem Rahmen nachsehen: Schon da?"
         )
+        if len(names) > 1:
+            text += "\nDie Antwort gilt für alle genannten Dateien."
+        dialog = SimpleDialog(
+            self, title="Evtl. schon auf dem Rahmen", text=text,
+            buttons=["Ja, schon da", "Nein, noch einmal übertragen", "Weiß nicht, jetzt auslassen"],
+            default=_LEAVE_OUT, cancel=_LEAVE_OUT,
+        )
+        try:
+            return dialog.go()
+        except tk.TclError:  # das Programm wurde inzwischen geschlossen
+            return _LEAVE_OUT
 
     def _confirm_unclean(self, items: list[Prepared]) -> bool:
         names = _bullets([item.source.name for item in items])
@@ -1312,6 +1360,7 @@ class App(_BaseWindow):
             prints: dict = {}  # Fingerabdruck je Quelldatei (oder None)
             items: list[Prepared] = []
             skipped: list[str] = []
+            arrived: list[Path] = []
             progress = eng.SendProgress(total=total)
             error = None
             try:
@@ -1341,8 +1390,8 @@ class App(_BaseWindow):
                     files, max_side=max_side, quality=quality, stop=stop, on_item=on_item
                 )
                 items = self._sendable(prepared, skipped)
-                items = self._without_unsure(items, prints, history_key, skipped)
-                if not items:
+                items = self._without_unsure(items, prints, history_key, skipped, arrived)
+                if not items and (skipped or not arrived):
                     raise eng.EngineError("Es wurde nichts gesendet.")
                 volume = sum(item.bytes_out for item in items)
                 self._post(
@@ -1359,8 +1408,9 @@ class App(_BaseWindow):
                 def on_line(line: str) -> None:
                     nonlocal recorded
                     self._post("log", line)
-                    # Jede bestätigte Datei sofort ins Sende-Protokoll, damit
-                    # auch ein abgebrochener Durchgang nichts doppelt sendet.
+                    # Jede bestätigte Datei sofort im Sende-Protokoll vermerken,
+                    # damit auch ein abgebrochener Durchgang nichts doppelt
+                    # sendet. In die Datei schreibt es autosave alle paar Sekunden.
                     while recorded < len(progress.ids):
                         source = items[progress.indices[recorded]].source
                         fp = prints.get(source)
@@ -1376,14 +1426,15 @@ class App(_BaseWindow):
                             f"{progress.sent} von {progress.total} gesendet …",
                         )
 
-                self.engine.send(
-                    [item.path for item in items],
-                    frame=frame,
-                    caption=caption,
-                    fit=fit,
-                    progress=progress,
-                    on_line=on_line,
-                )
+                with self.history.autosave(_AUTOSAVE_SECONDS):
+                    self.engine.send(
+                        [item.path for item in items],
+                        frame=frame,
+                        caption=caption,
+                        fit=fit,
+                        progress=progress,
+                        on_line=on_line,
+                    )
             except Cancelled:
                 error = "Abgebrochen."
             except eng.EngineError as exc:
@@ -1404,26 +1455,32 @@ class App(_BaseWindow):
             # am Rahmen angekommen ist.
             saved = self.history.save()
             names = [source.name for source in unsure]
-            self._post("call", lambda: self._finish_send(sent, skipped, error, names, saved))
+            self._post(
+                "call", lambda: self._finish_send(sent, skipped, error, names, saved, arrived)
+            )
 
         self._background(work)
 
     def _finish_send(
         self, sent: list[Path], skipped: list[str], error: str | None,
-        unsure: list[str], saved: bool,
+        unsure: list[str], saved: bool, arrived: list[Path],
     ) -> None:
-        """Bestätigte Fotos verlassen die Liste: ein erneutes „Fotos senden“
-        überträgt nur, was noch fehlt."""
+        """Bestätigte Fotos (und laut Benutzer schon vorhandene) verlassen die
+        Liste: ein erneutes „Fotos senden“ überträgt nur, was noch fehlt."""
         self._set_busy(False)
-        if sent:
-            done = set(sent)
+        done = {*sent, *arrived}
+        if done:
             self.files[:] = [f for f in self.files if f not in done]
             self._refresh_files_summary()
+        for file in arrived:
+            self._log(f"  schon auf dem Rahmen, als gesendet gemerkt: {file.name}")
         for line in skipped:
             self._log(f"  nicht gesendet: {line}")
         for name in unsure:
             self._log(f"  unsicher, evtl. schon auf dem Rahmen: {name}")
         details = ""
+        if arrived:
+            details += f"\n\n{len(arrived)} Datei(en) waren schon da und gelten jetzt als gesendet."
         if unsure:
             details += (
                 f"\n\nOffen ist, ob angekommen:\n{_bullets(unsure)}\n"
@@ -1441,14 +1498,16 @@ class App(_BaseWindow):
             self._post("status", f"Fertig: {count} Datei(en) gesendet.")
             self._post("footer", f"{count} Datei(en) erfolgreich übertragen.")
             self._log("✔ Übertragung abgeschlossen.")
-            show = messagebox.showwarning if details else messagebox.showinfo
-            show(
-                "Gesendet",
+            problems = unsure or skipped or not saved
+            show = messagebox.showwarning if problems else messagebox.showinfo
+            title, text = "Gesendet", (
                 f"{count} Datei(en) wurden an den Rahmen übertragen.\n\n"
                 "Der Rahmen zeigt neue Fotos je nach Einstellung sofort oder "
-                "beim nächsten Wechsel an." + details,
-                parent=self,
+                "beim nächsten Wechsel an."
             )
+            if not count:
+                title, text = "Nichts mehr zu senden", "Es war nichts mehr zu übertragen."
+            show(title, text + details, parent=self)
         else:
             if count:
                 error += (
@@ -1504,13 +1563,13 @@ class App(_BaseWindow):
         self._background(work)
 
     def _has_sender_name(self) -> bool:
-        """(Worker) Gibt es schon Rahmen oder einen Absendernamen, obwohl die
-        Rahmenliste leer aussieht (noch nicht geladen, Fehler beim Laden)? Im
-        Zweifel ja – ein vorhandener Name darf nicht verloren gehen."""
+        """(Worker) Hat der Benutzer schon einen Absendernamen gewählt, obwohl die
+        Rahmenliste leer aussieht (alle entfernt, noch nicht geladen, Fehler beim
+        Laden)? Im Zweifel ja – ein gewählter Name darf nicht verloren gehen."""
         if not self.engine.config.exists():
             return False
         try:
-            return bool(self.engine.client_name(saved_only=True) or self.engine.frames())
+            return bool(self.engine.client_name(saved_only=True))
         except eng.EngineError:
             return True
 
@@ -1720,9 +1779,17 @@ class App(_BaseWindow):
         target = device.dcim_path
         files = list(self.files)
         unsure = [f for f in files if (target, f) in self._usb_unsure]
-        if unsure and not self._confirm_unsure([f.name for f in unsure]):
+        answer = self._confirm_unsure([f.name for f in unsure]) if unsure else _AGAIN
+        if answer != _AGAIN:
             files = [f for f in files if f not in unsure]
+            if answer == _ARRIVED:
+                self._usb_unsure -= {(target, f) for f in unsure}
+                self.files[:] = [f for f in self.files if f not in unsure]
+                self._refresh_files_summary()
+                for file in unsure:
+                    self._usb_log_line(f"  schon auf dem Rahmen: {file.name}")
             if not files:
+                self.usb_hint.configure(text="Es wurde nichts kopiert.")
                 return
         quality = int(self.settings["quality"])
         max_side = self._target_side()
@@ -1854,7 +1921,20 @@ class App(_BaseWindow):
 
     # -- Schließen -----------------------------------------------------
 
+    def _on_close(self) -> None:
+        """Fenster schließen: während einer Übertragung erst nach Rückfrage."""
+        if self.busy and not messagebox.askyesno(
+            "Vorgang läuft noch",
+            "Es läuft noch ein Vorgang, zum Beispiel eine Übertragung.\n\n"
+            "Trotzdem abbrechen und schließen? Dabei kann auf dem Rahmen eine "
+            "unvollständige Datei zurückbleiben.",
+            icon="warning", default="no", parent=self,
+        ):
+            return
+        self.destroy()
+
     def destroy(self) -> None:
+        self._closing.set()
         for attr in ("_poll_id", "_startup_id"):
             job = getattr(self, attr, None)
             if job:
@@ -1867,7 +1947,10 @@ class App(_BaseWindow):
         if alive:
             self._cancel_event.set()
             self.engine.cancel()
-            deadline = time.monotonic() + 3
+            self.withdraw()  # ist schon zu, auch wenn das Aufräumen noch dauert
+            # Eine USB-Kopie, die nicht reagiert, wird erst nach _STOP_SECONDS
+            # beendet; danach räumt der Worker noch seine Kopien weg.
+            deadline = time.monotonic() + 3 + (usbdcim._STOP_SECONDS if self.busy else 0)
             for worker in alive:
                 worker.join(timeout=max(0.0, deadline - time.monotonic()))
         self.history.save()  # falls die Datei beim letzten Mal gesperrt war
@@ -1909,5 +1992,5 @@ def main() -> None:
         pass
 
     app = App()
-    app.protocol("WM_DELETE_WINDOW", app.destroy)
+    app.protocol("WM_DELETE_WINDOW", app._on_close)
     app.mainloop()

@@ -40,7 +40,8 @@ def _powershell() -> str | None:
     return str(fallback) if fallback.is_file() else None
 
 
-# So lange darf das Skript nach „Abbrechen“ noch den Stand melden.
+# So lange darf das Skript nach „Abbrechen“ noch den Stand melden. Das Schließen
+# des Fensters (App.destroy) wartet etwas länger.
 _STOP_SECONDS = 5.0
 
 _TIMEOUT_TEXT = (

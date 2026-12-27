@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -434,11 +435,12 @@ class Engine:
 
     def client_name(self, saved_only: bool = False) -> str:
         """Name, unter dem die Rahmen diesen PC anzeigen (gilt für alle). Mit
-        ``saved_only`` leer, wenn noch keiner festgelegt wurde."""
+        ``saved_only`` leer, wenn noch keiner gewählt wurde: den Namen aus PC und
+        Windows-Konto trägt die Engine selbst ein, sogar beim gescheiterten Koppeln."""
         code, lines = self._run(["name"], timeout=30)
         text = self._check(code, lines).strip()
         name = re.sub(r" \(the default; nothing is saved in .*\)$", "", text)
-        return "" if saved_only and name != text else name
+        return "" if saved_only and (name != text or _is_auto_name(name)) else name
 
     def info(self, frame: str | None = None) -> FrameInfo:
         args = ["-discover", "5s"]
@@ -590,9 +592,9 @@ class Engine:
 
     def _fit_command(self, args: list[str], files: list[Path], indices: list[int]) -> list[int]:
         """So viele Dateien vom Anfang der Liste, wie in eine Befehlszeile passen."""
-        length = len(subprocess.list2cmdline(self.command(args)))
+        length = _command_length(self.command(args))
         for count, index in enumerate(indices):
-            length += 1 + len(subprocess.list2cmdline([str(files[index])]))
+            length += 1 + _command_length([str(files[index])])
             if length > _MAX_COMMAND and count:
                 return indices[:count]
         return indices
@@ -611,11 +613,13 @@ class Engine:
         before = progress.sent
         errors: list[str] = []
         broken_off = False  # die Engine war mitten in einem Foto
+        explained = False  # nach dem letzten bestätigten Foto kam eine Meldung
 
         def handle(line: str) -> None:
-            nonlocal broken_off
+            nonlocal broken_off, explained
             match = _SENT_RE.match(line.strip())
             if match:
+                explained = False
                 progress.indices.append(batch[progress.sent - before])
                 progress.ids.append(int(match.group(1)))
                 progress.sent += 1
@@ -627,6 +631,7 @@ class Engine:
                     broken_off = True
                 errors.append(reason)
                 if line.startswith("unframeo:"):
+                    explained = True
                     progress.current = line
             if on_line:
                 on_line(line)
@@ -640,7 +645,9 @@ class Engine:
             if exc.killed:
                 progress.unsure += open_photos()[:1]
             raise
-        if broken_off:
+        # Ohne Grund beendet: abgestürzt oder von außen beendet (Virenscanner,
+        # Task-Manager), womöglich mitten im nächsten Foto.
+        if broken_off or (code != 0 and not explained):
             progress.unsure += open_photos()[:1]
         if code != 0:
             raw = "\n".join(errors)
@@ -657,6 +664,22 @@ _SENDING_RE = re.compile(r"^unframeo: sending .*: frameo: ")
 _SETTLED_RE = re.compile(
     r"^unframeo: (the frame refused |open |read (?!tcp|udp)|.* is empty$|.*larger than the protocol)"
 )
+
+
+def _is_auto_name(name: str) -> bool:
+    """Hat die Engine diesen Absendernamen selbst gebildet (``PC\\Konto@PC``)?
+    Nach einem Umbenennen des PCs steht darin noch der alte Rechnername."""
+    match = re.fullmatch(r"([^\\@]+)\\(.+)@([^\\@]+)", name)
+    if not match:
+        return False
+    host = match.group(3).casefold()
+    return host in (match.group(1).casefold(), socket.gethostname().casefold())
+
+
+def _command_length(command: list[str]) -> int:
+    """Länge der Befehlszeile, wie Windows sie zählt: ein Emoji gilt doppelt."""
+    text = subprocess.list2cmdline(command)
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def _size(path: Path) -> int:

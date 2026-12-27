@@ -4,7 +4,9 @@ Prüft Koppeln, Senden (inkl. Fortschritt) und Fehlerbehandlung, ohne dass ein
 echter Bilderrahmen nötig ist.
 """
 
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -35,6 +37,7 @@ class GuiFlowTests(unittest.TestCase):
         gui.messagebox.showerror = lambda *a, **k: None
         gui.messagebox.askyesno = lambda *a, **k: True
         self.gui = gui
+        self.unsicher_antwort(gui._LEAVE_OUT)
         self.app = gui.App()
         self.app.withdraw()
         self.pump(0.6)
@@ -74,6 +77,21 @@ class GuiFlowTests(unittest.TestCase):
         color = tuple(zlib.crc32(name.encode()).to_bytes(4, "big")[:3])  # je Name ein anderes Bild
         Image.new("RGB", size, color).save(path, quality=90)
         return path
+
+    def unsicher_antwort(self, antwort: int) -> list[str]:
+        """Beantwortet ab jetzt die Frage nach evtl. schon übertragenen Dateien.
+        Liefert die (noch folgenden) Fragetexte."""
+        fragen: list[str] = []
+
+        def dialog(_master, *, text, buttons, default, cancel, **_kwargs):
+            self.assertEqual((len(buttons), default, cancel), (3, 2, 2))
+            fragen.append(text)
+            return mock.Mock(go=lambda: antwort)
+
+        patcher = mock.patch.object(self.gui, "SimpleDialog", dialog)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return fragen
 
     def koppeln(self) -> None:
         self.app.code_var.set("12345678")
@@ -261,15 +279,22 @@ class GuiFlowTests(unittest.TestCase):
         self.assertIn("1 Datei(en) wurden nicht kopiert", text)
 
         # b ist vielleicht schon dort: nicht ungefragt als b_2 anlegen.
-        fragen: list[str] = []
-        self.gui.messagebox.askyesno = lambda _t, text, **k: bool(fragen.append(text))
+        fragen = self.unsicher_antwort(self.gui._LEAVE_OUT)
         self.assertEqual([p.name for p, _size in self.usb_kopie()], ["c.jpg"])
         self.assertIn("b.jpg", fragen[0])
         self.assertEqual(self.dateinamen(), ["b.jpg"])
-        self.gui.messagebox.askyesno = lambda *a, **k: True
+        self.unsicher_antwort(self.gui._AGAIN)
         self.assertEqual([p.name for p, _size in self.usb_kopie()], ["b.jpg"])
         self.assertEqual(self.dateinamen(), [])
         self.assertEqual(gezeigt[-1][0], "Kopiert")
+
+    def test_usb_datei_als_angekommen_abhaken(self) -> None:
+        self.app._add_paths([self.photo("a.jpg"), self.photo("b.jpg")])
+        self.app._usb_unsure.add(("::x\\DCIM", self.dir / "a.jpg"))
+        self.unsicher_antwort(self.gui._ARRIVED)
+        self.assertEqual([p.name for p, _size in self.usb_kopie()], ["b.jpg"])
+        self.assertEqual(self.dateinamen(), [])
+        self.assertEqual(self.app._usb_unsure, set())
 
     def test_usb_kopie_laesst_sich_abbrechen(self) -> None:
         self.app._add_paths([self.photo("a.jpg"), self.photo("b.jpg")])
@@ -299,14 +324,7 @@ class GuiFlowTests(unittest.TestCase):
         self.koppeln()
         self.app._add_paths([self.photo(n) for n in ("a.jpg", "getrennt.jpg", "b.jpg", "c.jpg")])
         gezeigt = self.dialoge()
-        fragen: list[str] = []
-        antwort = True
-
-        def frage(_title, text, **k) -> bool:
-            fragen.append(text)
-            return antwort
-
-        self.gui.messagebox.askyesno = frage
+        fragen = self.unsicher_antwort(self.gui._AGAIN)
         self.assertEqual(self.senden().count("Sent "), 1)
         self.assertEqual(fragen, [])
         self.assertIn("Offen ist, ob angekommen:\n• getrennt.jpg", gezeigt[-1][1])
@@ -316,7 +334,7 @@ class GuiFlowTests(unittest.TestCase):
         self.assertEqual(log.count("Sent "), 2)
         self.assertEqual(self.dateinamen(), ["getrennt.jpg"])
 
-        antwort = False  # liegt schon auf dem Rahmen
+        fragen = self.unsicher_antwort(self.gui._LEAVE_OUT)
         self.assertEqual(self.senden().count("Sent "), 0)
         self.assertEqual(self.dateinamen(), ["getrennt.jpg"])
 
@@ -331,6 +349,137 @@ class GuiFlowTests(unittest.TestCase):
         self.assertEqual(self.senden().count("Sent "), 1)
         self.assertEqual(len(fragen), 1)
 
+    def test_offenes_foto_als_angekommen_abhaken(self) -> None:
+        self.koppeln()
+        ordner = self.dir / "urlaub"
+        ordner.mkdir()
+        self.photo("urlaub/getrennt.jpg")
+        self.app._add_paths([ordner / "getrennt.jpg"])
+        self.assertEqual(self.senden().count("Sent "), 0)
+        self.assertEqual(self.dateinamen(), ["getrennt.jpg"])
+
+        gezeigt = self.dialoge()
+        fragen = self.unsicher_antwort(self.gui._ARRIVED)
+        self.assertEqual(self.senden().count("Sent "), 0)
+        self.assertEqual(len(fragen), 1)
+        self.assertEqual(self.dateinamen(), [])
+        self.assertEqual([titel for titel, _ in gezeigt], ["Nichts mehr zu senden"])
+        self.assertIn("1 Datei(en) waren schon da", gezeigt[0][1])
+
+        # Der nächste Abgleich bietet es nicht wieder an, auch nach einem Neustart.
+        self.assertEqual(self.gui.SentHistory().count("0xabc123"), 1)
+        self.gui.filedialog.askdirectory = lambda *a, **k: str(ordner)
+        self.app._sync_folder()
+        self.assertTrue(self.wait_for(lambda: not self.app.busy))
+        self.assertEqual(self.dateinamen(), [])
+
+    def test_protokoll_wird_waehrend_des_sendens_gespeichert(self) -> None:
+        # Das letzte Foto hängt: sent.json muss die übrigen schon kennen.
+        self.koppeln()
+        self.app._add_paths([self.photo(n) for n in ("a.jpg", "b.jpg", "haengt.jpg")])
+        datei = self.dir / "appdata" / "frameo-uploader" / "sent.json"
+
+        def gespeichert() -> list[str]:
+            try:
+                eintraege = json.loads(datei.read_text(encoding="utf-8"))["frames"]["0xabc123"]
+            except (OSError, ValueError, KeyError):
+                return []
+            return sorted(e["name"] for e in eintraege.values())
+
+        with mock.patch.object(self.gui, "_AUTOSAVE_SECONDS", 0.2, create=True):
+            self.app._start_send()
+            self.assertTrue(self.wait_for(lambda: gespeichert() == ["a.jpg", "b.jpg"], timeout=8))
+            self.assertTrue(self.app.busy)
+            self.app._cancel()
+            self.assertTrue(self.wait_for(lambda: not self.app.busy))
+
+    def test_speicherfehler_bricht_das_senden_nicht_ab(self) -> None:
+        self.koppeln()
+        self.app._add_paths([self.photo(f"{i}.jpg") for i in range(6)])
+        with mock.patch.object(self.gui, "_AUTOSAVE_SECONDS", 0.05), \
+                mock.patch("frameo_uploader.history.os.replace", side_effect=OSError("voll")) as replace:
+            self.assertEqual(self.senden().count("Sent "), 6)
+        self.assertGreater(replace.call_count, 2)
+        self.assertEqual(self.dateinamen(), [])
+        self.assertTrue(self.app.history.save())
+        self.assertEqual(self.gui.SentHistory().count("0xabc123"), 6)
+
+    def test_abgestuerzte_engine_laesst_nur_ein_foto_offen(self) -> None:
+        self.koppeln()
+        self.app._add_paths([self.photo(n) for n in ("a.jpg", "absturz.jpg", "b.jpg")])
+        self.assertEqual(self.senden().count("Sent "), 1)
+        fragen = self.unsicher_antwort(self.gui._LEAVE_OUT)
+        self.assertEqual(self.senden().count("Sent "), 1)
+        self.assertIn("absturz.jpg", fragen[0])
+        self.assertNotIn("b.jpg", fragen[0])
+
+    def test_schliessen_waehrend_eines_vorgangs_nur_nach_rueckfrage(self) -> None:
+        self.koppeln()
+        self.app._add_paths([self.photo("a.jpg"), self.photo("haengt.jpg")])
+        self.app._start_send()
+        fragen: list[str] = []
+        self.gui.messagebox.askyesno = lambda _t, text, **k: bool(fragen.append(text))
+        self.app._on_close()
+        self.assertEqual(len(fragen), 1)
+        self.assertTrue(self.wait_for(lambda: "Sent " in self.app.log.get("1.0", "end")))
+        self.gui.messagebox.askyesno = lambda *a, **k: True
+        with mock.patch.object(self.app, "destroy") as destroy:
+            self.app._on_close()
+        destroy.assert_called_once_with()
+        self.app._cancel()
+        self.assertTrue(self.wait_for(lambda: not self.app.busy))
+        self.gui.messagebox.askyesno = lambda *a, **k: self.fail("ohne Vorgang keine Frage")
+        with mock.patch.object(self.app, "destroy") as destroy:
+            self.app._on_close()
+        destroy.assert_called_once_with()
+
+    def test_schliessen_beendet_auch_ein_blockiertes_usb_skript(self) -> None:
+        self.app._add_paths([self.photo("a.jpg")])
+        script = self.dir / "blockiert.ps1"
+        script.write_text("Write-Output \"QUEUED`t0`ta.jpg\"; Start-Sleep 40", encoding="utf-8")
+        temp = self.dir / "temp"
+        temp.mkdir()
+        gestartet: list[subprocess.Popen] = []
+        popen = subprocess.Popen
+
+        def starten(*args, **kwargs):
+            gestartet.append(popen(*args, **kwargs))
+            return gestartet[-1]
+
+        usb = self.gui.usbdcim
+        with mock.patch.object(tempfile, "tempdir", str(temp)), \
+                mock.patch.object(usb, "asset_path", return_value=script), \
+                mock.patch.object(usb.subprocess, "Popen", starten):
+            self.app._usb_found([usb.UsbDevice("Rahmen", "::x", "::x\\DCIM")])
+            self.app._usb_copy()
+            self.assertTrue(self.wait_for(lambda: "QUEUED" in self.app.usb_log.get("1.0", "end")))
+            start = time.monotonic()
+            self.app.destroy()
+        self.assertLess(time.monotonic() - start, usb._STOP_SECONDS + 4)
+        self.assertEqual([proc.poll() is None for proc in gestartet], [False])
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_ordnersuche_friert_das_fenster_nicht_ein(self) -> None:
+        ordner = self.dir / "gross"
+        (ordner / "unter").mkdir(parents=True)
+        self.photo("gross/a.jpg")
+        self.photo("gross/unter/b.jpg")
+        collect = self.gui.collect_files
+        weiter = threading.Event()
+
+        def langsam(*args, **kwargs):
+            weiter.wait(5)
+            return collect(*args, **kwargs)
+
+        with mock.patch.object(self.gui, "collect_files", langsam):
+            start = time.monotonic()
+            self.app._add_paths([str(ordner)])
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertEqual(self.app.files, [])
+            weiter.set()
+            self.assertTrue(self.wait_for(lambda: len(self.app.files) == 2))
+        self.assertEqual(self.dateinamen(), ["a.jpg", "b.jpg"])
+
     def test_abbruch_mitten_im_foto_fragt_vor_dem_naechsten_senden(self) -> None:
         self.koppeln()
         self.app._add_paths([self.photo("a.jpg"), self.photo("haengt.jpg")])
@@ -339,8 +488,7 @@ class GuiFlowTests(unittest.TestCase):
         self.app._cancel()
         self.assertTrue(self.wait_for(lambda: not self.app.busy))
         self.assertEqual(self.dateinamen(), ["haengt.jpg"])
-        fragen: list[str] = []
-        self.gui.messagebox.askyesno = lambda _t, text, **k: bool(fragen.append(text))
+        fragen = self.unsicher_antwort(self.gui._LEAVE_OUT)
         self.assertEqual(self.senden().count("Sent "), 0)
         self.assertIn("haengt.jpg", fragen[0])
 
@@ -642,6 +790,27 @@ class GuiFlowTests(unittest.TestCase):
     def test_erste_kopplung_setzt_den_angezeigten_namen(self) -> None:
         self.koppeln()
         self.assertEqual(self.app.engine.client_name(), "Windows-PC")
+
+    def test_kontoname_wird_nach_gescheitertem_koppeln_nicht_absender(self) -> None:
+        self.app.code_var.set("00000000")
+        self.app._start_pair()
+        self.assertTrue(self.wait_for(lambda: not self.app.busy))
+        self.assertIn("\\", self.app.engine.client_name())  # von der Engine eingetragen
+        self.koppeln()
+        self.assertEqual(self.app.engine.client_name(), "Windows-PC")
+
+    def test_gewaehlter_name_ueberlebt_das_entfernen_aller_rahmen(self) -> None:
+        self.app.name_var.set("Papa")
+        self.koppeln()
+        self.app.engine.forget("Wohnzimmer")
+        self.app.destroy()
+        self.app = self.gui.App()
+        self.app.withdraw()
+        self.pump(0.6)
+        self.ruhe()
+        self.assertEqual(self.app.frames, [])
+        self.koppeln()
+        self.assertEqual(self.app.engine.client_name(), "Papa")
 
     def test_einstellungen_im_bisherigen_format(self) -> None:
         # Bisher wurde nur "max_side" ohne weitere Kennzeichnung gespeichert.

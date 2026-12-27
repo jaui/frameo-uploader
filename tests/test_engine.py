@@ -147,6 +147,21 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.indices, [0, 1, 2, 3, 5])
         self.assertEqual(result.failed, [(4, "Datei nicht gefunden")])
 
+    def test_absturz_der_engine_laesst_das_naechste_foto_offen(self) -> None:
+        self.engine.pair("12345678")
+        files = [self._photo("a.jpg"), self._photo("absturz.jpg"), self._photo("b.jpg")]
+        progress = SendProgress(total=3)
+        with self.assertRaises(EngineError):
+            self.engine.send(files, progress=progress)
+        self.assertEqual((progress.indices, progress.unsure, progress.failed), ([0], [1], []))
+
+    def test_send_viele_emojis_im_namen(self) -> None:
+        # Windows zählt ein Emoji in der Befehlszeile doppelt.
+        self.engine.pair("12345678")
+        files = [self._photo(f"{i:03d}_{'🎄' * 60}.jpg") for i in range(200)]
+        with mock.patch.dict(os.environ, {"FAKE_ENGINE_DELAY_MS": "0"}):
+            self.assertEqual(self.engine.send(files).sent, 200)
+
     def test_was_als_offen_gilt(self) -> None:
         prefix = "unframeo: sending C:\\x\\a.jpg: frameo: "
         faelle = {
@@ -224,6 +239,18 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(self.engine.client_name(), "nutzer@pc")
             self.assertEqual(self.engine.client_name(saved_only=True), "")
         self.assertEqual(self.engine.client_name(saved_only=True), "Papa")
+
+    def test_automatischer_absendername_gilt_nicht_als_gewaehlt(self) -> None:
+        with mock.patch.object(engine.socket, "gethostname", return_value="Neu-PC"):
+            for name, gewaehlt in (
+                ("NEU-PC\\Erika Muster@Neu-PC", False),
+                ("FIRMA\\erika@Neu-PC", False),
+                ("ALT-PC\\erika@Alt-PC", False),  # PC inzwischen umbenannt
+                ("Papa", True), ("erika@Neu-PC", True), ("Oma\\Opa@Haus", True),
+            ):
+                with self.subTest(name), mock.patch.object(self.engine, "_run", return_value=(0, [name])):
+                    self.assertEqual(self.engine.client_name(saved_only=True), name if gewaehlt else "")
+                    self.assertEqual(self.engine.client_name(), name)
 
     def test_forget(self) -> None:
         self.engine.pair("12345678")

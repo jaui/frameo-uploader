@@ -1,10 +1,14 @@
 """Tests für die Bildvorbereitung."""
 
 import os
+import subprocess
+import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -233,6 +237,78 @@ class FormatTests(unittest.TestCase):
             with self.subTest(name), Image.open(self._prepare(self.dir / name, max_side=250).path) as check:
                 histogram = check.convert("L").histogram()
                 self.assertGreater(sum(histogram[16:240]), 250 * 250 * 0.2)
+
+    def test_foto_mit_200_megapixeln(self) -> None:
+        source = self.dir / "handy.jpg"
+        Image.new("L", (16320, 12240), 128).save(source, quality=50)
+        item = self._prepare(source, max_side=1280)
+        self.assertEqual((item.unclean, item.width, item.height), (False, 1280, 960))
+        with Image.open(item.path) as im:
+            self.assertEqual(im.size, (1280, 960))
+
+    def test_absichtlich_riesiges_bild_wird_nicht_entpackt(self) -> None:
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        source = self.dir / "bombe.png"
+        source.write_bytes(
+            b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 20000, 16000, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"")) + chunk(b"IEND", b"")
+        )
+        item = self._prepare(source, max_side=1280)
+        self.assertTrue(item.unclean)
+        self.assertIn("DecompressionBomb", item.note)
+
+    def test_grosses_jpeg_wird_verkleinert_dekodiert(self) -> None:
+        # Halb rot, halb blau, hochkant gedreht: Maße und Ausrichtung stimmen.
+        source = self.dir / "gross.jpg"
+        im = Image.new("RGB", (8001, 6000), (250, 0, 0))
+        im.paste((0, 0, 250), (4000, 0, 8001, 6000))
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        im.save(source, exif=exif)
+        dekodiert: list = []
+        transpose = imageprep.ImageOps.exif_transpose
+
+        def merken(image):
+            dekodiert.append(image.size)
+            return transpose(image)
+
+        with mock.patch.object(imageprep.ImageOps, "exif_transpose", merken):
+            item = self._prepare(source, max_side=1280)
+        self.assertLess(dekodiert[0][0], 8001)
+        self.assertGreaterEqual(dekodiert[0][0], 2560)
+        self.assertEqual((item.width, item.height), (960, 1280))
+        with Image.open(item.path) as im:
+            self.assertEqual(im.size, (960, 1280))
+            self.assertGreater(im.getpixel((480, 100))[0], 200)
+            self.assertGreater(im.getpixel((480, 1200))[2], 200)
+
+    def test_grosse_bilder_nacheinander(self) -> None:
+        files = [self.dir / f"{i}.png" for i in range(4)]
+        for file in files:
+            Image.new("RGB", (300, 200)).save(file)
+        gleichzeitig = hoechstens = 0
+        sperre = threading.Lock()
+        transpose = imageprep.ImageOps.exif_transpose
+
+        def merken(image):
+            nonlocal gleichzeitig, hoechstens
+            with sperre:
+                gleichzeitig += 1
+                hoechstens = max(hoechstens, gleichzeitig)
+            time.sleep(0.1)
+            with sperre:
+                gleichzeitig -= 1
+            return transpose(image)
+
+        with mock.patch.object(imageprep.ImageOps, "exif_transpose", merken), \
+                mock.patch.object(imageprep, "_LARGE_PIXELS", 1000, create=True), \
+                WorkArea() as area:
+            items = area.prepare(files, max_side=100, workers=4)
+        self.assertEqual(hoechstens, 1)
+        self.assertEqual([item.unclean for item in items], [False] * 4)
+        self.assertFalse(imageprep._large_image.locked())
 
     def test_halbes_emoji_im_namen(self) -> None:
         source = self.dir / "Strand \ud83c.png"
@@ -616,6 +692,38 @@ class HelperTests(unittest.TestCase):
             found = collect_files([root, root / "a.jpg"])
             names = sorted(p.name for p in found)
             self.assertEqual(names, ["a.jpg", "b.png"])
+
+    @unittest.skipUnless(os.name == "nt", "nur unter Windows")
+    def test_collect_files_folgt_keinen_verknuepften_ordnern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ordner, fremd = Path(tmp) / "ordner", Path(tmp) / "fremd"
+            (ordner / "unter").mkdir(parents=True)
+            fremd.mkdir()
+            (ordner / "unter" / "a.jpg").write_bytes(b"x")
+            (fremd / "b.jpg").write_bytes(b"x")
+            links = {
+                ordner / "unter" / "schleife1": ordner, ordner / "unter" / "schleife2": ordner,
+                ordner / "zu fremd": fremd, Path(tmp) / "einstieg": ordner,
+            }
+            for link, target in links.items():
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                    check=True, stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                self.addCleanup(lambda path=link: path.exists() and os.rmdir(path))
+            # Als Abbruch zählt, wenn die Suche nach fünf Sekunden noch läuft.
+            ende = time.monotonic() + 5
+            found = collect_files([ordner], stop=lambda: time.monotonic() > ende)
+            self.assertEqual([p.name for p in found], ["a.jpg"])
+            # Ausdrücklich gewählt wird auch eine Verknüpfung durchsucht.
+            self.assertEqual(len(collect_files([Path(tmp) / "einstieg"])), 1)
+            for link in links:
+                os.rmdir(link)
+
+    def test_collect_files_laesst_sich_abbrechen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(imageprep.Cancelled):
+                collect_files([Path(tmp)], stop=lambda: True)
 
     def test_collect_files_lehnt_fremde_dateien_ab(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,7 +13,9 @@ import io
 import os
 import re
 import shutil
+import stat
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -75,6 +77,17 @@ _KEEP_EXIF_TAGS = (
 _KEEP_INTEROP_TAGS = (1, 2)  # Farbraum-Kennung (R98 = sRGB, R03 = Adobe RGB)
 
 _NOTE_CLEANED = "Metadaten bereinigt, ohne Standort/persönliche Daten"
+
+# Pillow verweigert Bilder ab dem Doppelten dieses Werts (Schutz vor winzigen
+# Dateien, die den Speicher füllen). 200-Megapixel-Fotos von Handys müssen durch.
+_MAX_PIXELS = 300_000_000
+if Image is not None:
+    Image.MAX_IMAGE_PIXELS = _MAX_PIXELS // 2
+
+# Beim Verarbeiten braucht ein Bild rund 8 Byte je Pixel. Ab dieser Größe kommt
+# deshalb immer nur eines auf einmal an die Reihe.
+_LARGE_PIXELS = 40_000_000
+_large_image = threading.Lock()
 
 # Ein JPEG-APP1-Segment fasst höchstens 65533 Nutzbytes.
 _MAX_APP1 = 65533
@@ -384,6 +397,7 @@ def prepare_one(
     quality: int = 88,
     index: int = 0,
     out_name: str | None = None,
+    stop=None,
 ) -> Prepared:
     source = Path(source)
     problem = file_problem(source)
@@ -401,8 +415,23 @@ def prepare_one(
         return Prepared(source=source, path=source, bytes_in=size_in, bytes_out=size_in)
 
     out = workdir / (out_name or f"{index:03d}_{source.stem[:60]}.jpg")
+    alone = False  # hält _large_image
     try:
         with Image.open(source) as opened:
+            full_size = opened.size
+            long_side = max(full_size)
+            needs_resize = bool(max_side) and long_side > int(max_side)
+            if needs_resize and opened.format in ("JPEG", "MPO"):
+                # Große Fotos gleich verkleinert dekodieren, aber mindestens
+                # doppelt so groß wie nötig: das spart viel Speicher.
+                opened.draft(None, tuple(
+                    max(1, side * 2 * int(max_side) // long_side) for side in full_size
+                ))
+            if opened.width * opened.height > _LARGE_PIXELS:
+                _large_image.acquire()
+                alone = True
+                if stop is not None and stop():
+                    raise Cancelled()
             opened.load()
             raw_exif = opened.info.get("exif")
             # MPO: JPEG mit weiteren Bildern dahinter (Vorschau, HDR-Zusatzbild).
@@ -425,9 +454,8 @@ def prepare_one(
             except Exception:  # Angaben nicht darstellbar: neu kodieren, ohne EXIF
                 exif, exif_ok = None, False
             im = ImageOps.exif_transpose(opened)
-            width, height = im.size
-            long_side = max(width, height)
-            needs_resize = bool(max_side) and long_side > int(max_side)
+            # Maße des ganzen Bildes, auch wenn es verkleinert dekodiert wurde.
+            width, height = full_size if im.size == opened.size else full_size[::-1]
             exif_data = _exif_bytes(exif)
 
             cleaned = None
@@ -485,6 +513,8 @@ def prepare_one(
                 im.info = {}  # sonst schreibt Pillow den JPEG-Kommentar wieder hinein
                 im.save(out, "JPEG", quality=quality, optimize=True, progressive=True, **extra)
                 note = "verkleinert" if needs_resize else "neu gespeichert"
+    except Cancelled:
+        raise
     except Exception as exc:  # defekte oder exotische Datei
         return Prepared(
             source=source,
@@ -494,6 +524,9 @@ def prepare_one(
             note=f"nicht optimierbar ({exc.__class__.__name__})",
             unclean=True,
         )
+    finally:
+        if alone:
+            _large_image.release()
 
     size_out = out.stat().st_size
     # Aufnahmezeitpunkt zusätzlich als Dateidatum setzen: die Engine übernimmt
@@ -575,7 +608,7 @@ class WorkArea:
             file, index, name = job
             return prepare_one(
                 file, self.path, max_side=max_side, quality=quality,
-                index=index, out_name=name,
+                index=index, out_name=name, stop=stop,
             )
 
         items: list[Prepared] = []
@@ -608,19 +641,44 @@ class WorkArea:
         self.cleanup()
 
 
-def collect_files(paths, skipped: list[Path] | None = None) -> list[Path]:
+def _is_link(path: str) -> bool:
+    """Verweist der Ordner woandershin (symbolischer Link, Junction)? Das kann
+    auch ein übergeordneter Ordner sein: die Suche liefe endlos im Kreis."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+    )
+
+
+def _walk(folder: Path, stop=None):
+    """Alle unterstützten Dateien im Ordner und seinen Unterordnern."""
+    for root, dirs, names in os.walk(folder):
+        if stop is not None and stop():
+            raise Cancelled()
+        dirs[:] = [name for name in dirs if not _is_link(os.path.join(root, name))]
+        for name in names:
+            path = Path(root, name)
+            if is_supported(path) and path.is_file():
+                yield path
+
+
+def collect_files(paths, skipped: list[Path] | None = None, stop=None) -> list[Path]:
     """Dateien aus Auswahl/Ordner sammeln, Duplikate entfernen.
 
     Nur unterstützte Bild-/Videoformate werden übernommen – auch bei einzeln
     gewählten oder hineingezogenen Dateien. Ausdrücklich gewählte, aber nicht
-    unterstützte Dateien landen in ``skipped`` (falls angegeben).
+    unterstützte Dateien landen in ``skipped`` (falls angegeben). Verknüpfte
+    Unterordner werden nicht durchsucht. ``stop`` wie bei :meth:`WorkArea.prepare`.
     """
     seen: set[str] = set()
     result: list[Path] = []
     for raw in paths:
         path = Path(raw)
         if path.is_dir():
-            candidates = sorted(p for p in path.rglob("*") if p.is_file() and is_supported(p))
+            candidates = sorted(_walk(path, stop))
         elif path.is_file() and is_supported(path):
             candidates = [path]
         else:
@@ -628,6 +686,8 @@ def collect_files(paths, skipped: list[Path] | None = None) -> list[Path]:
                 skipped.append(path)
             continue
         for candidate in candidates:
+            if stop is not None and stop():
+                raise Cancelled()
             key = str(candidate.resolve()).lower()
             if key in seen:
                 continue

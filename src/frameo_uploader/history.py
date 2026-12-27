@@ -142,6 +142,7 @@ class SentHistory:
     def __init__(self, path: Path | None = None) -> None:
         self.path = Path(path) if path else data_dir() / "sent.json"
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()  # beim Senden speichert ein eigener Thread
         self._frames: dict[str, dict[str, dict]] = {}
         self._unsure: dict[str, dict[str, dict]] = {}
         self._cache: dict[str, list] = {}
@@ -200,6 +201,28 @@ class SentHistory:
 
     # -- Protokoll -----------------------------------------------------
 
+    @contextmanager
+    def autosave(self, seconds: float):
+        """Speichert im Hintergrund etwa alle ``seconds``, solange der Block läuft:
+        stürzt das Programm ab, fehlen nur die letzten Einträge. Dauert das
+        Schreiben lange (großes Protokoll), dann entsprechend seltener."""
+        done = threading.Event()
+
+        def work() -> None:
+            pause = seconds
+            while not done.wait(pause):
+                start = time.monotonic()
+                self.save()
+                pause = max(seconds, 20 * (time.monotonic() - start))
+
+        thread = threading.Thread(target=work, daemon=True, name="frameo-autosave")
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+
     def count(self, frame: str) -> int:
         with self._lock:
             return len(self._frames.get(frame, {}))
@@ -252,7 +275,11 @@ class SentHistory:
         """Schreibt das Protokoll (atomar über eine temporäre Datei). Was andere
         Fenster inzwischen gespeichert haben, bleibt erhalten. False, wenn es
         nicht gelang: die Einträge bleiben dann für den nächsten Versuch im
-        Speicher. Löst nie eine Ausnahme aus – das Senden ist hier längst vorbei."""
+        Speicher. Löst nie eine Ausnahme aus: am Senden ändert das nichts."""
+        with self._save_lock:
+            return self._save()
+
+    def _save(self) -> bool:
         with self._lock:
             if not self._dirty:
                 return True

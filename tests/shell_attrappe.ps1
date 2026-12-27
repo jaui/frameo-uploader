@@ -10,7 +10,12 @@
 #   -Modus haengt          wie "stockt", die Quelle bleibt dabei geöffnet
 #   -Modus vorab           wie "haengt", das Gerät nennt schon die volle Größe
 #   -Modus unsichtbar      wie "haengt", im Ziel ist noch nichts zu sehen
-#   -Modus nichts          im Ziel kommt nichts an (Kabel gezogen)
+#   -Modus nichts          im Ziel kommt nichts an
+#   -Modus abgezogen       jede Kopie dauert Sekunden, CopyHere wartet darauf;
+#                          bei der vierten wird das Kabel gezogen
+#   -Modus wirft           CopyHere bricht mitten in jeder Datei mit Fehler ab
+#   -Modus voll            wie "abgezogen", ohne Ende; auch jeder Blick in den
+#                          Ordner dauert Sekunden, die Zahl steht am Ende
 #   -OhneGroesse           Gerät nennt keine Dateigrößen
 #   -OhneEndung            Anzeigename ohne Dateiendung (Windows-Vorgabe)
 #   -OhneDateiname         Gerät kennt System.FileName nicht
@@ -38,6 +43,7 @@ $global:Attrappe = @{
     Modus = $Modus; Sekunden = $Sekunden; OhneEndung = [bool]$OhneEndung
     OhneDateiname = [bool]$OhneDateiname; OhneGroesse = [bool]$OhneGroesse
     Ziel = $DcimPath; Offen = @(); Start = $null; Quellen = @()
+    Zahl = 0; Weg = $false; Abfragen = 0
 }
 
 function global:New-AttrappenObjekt([hashtable]$werte, [hashtable]$methoden) {
@@ -53,6 +59,9 @@ function global:Get-ZielOrdner {
         Items = {
             # Fällige Kopien abschließen, dann den Ordnerinhalt zeigen.
             $a = $global:Attrappe
+            $a.Abfragen++
+            if ($a.Weg) { return }
+            if ($a.Modus -eq 'voll') { Start-Sleep -Milliseconds (1000 * $a.Sekunden) }
             if ($a.Modus -eq 'langsam') {
                 for ($k = 0; $k -lt $a.Offen.Count; $k++) {
                     $faellig = $a.Start.AddSeconds(($k + 1) * $a.Sekunden)
@@ -78,10 +87,27 @@ function global:Get-ZielOrdner {
                 }
             }
         }
+        ParseName = {
+            param($name)
+            $datei = Join-Path $global:Attrappe.Ziel $name
+            if (Test-Path -LiteralPath $datei) { return Get-Item -LiteralPath $datei -Force }
+            return $null
+        }
         CopyHere = {
             param($quelle, $schalter)
             $a = $global:Attrappe
             $ziel = Join-Path $a.Ziel ([System.IO.Path]::GetFileName($quelle))
+            if ($a.Modus -in 'abgezogen', 'voll') {
+                $a.Zahl++
+                Start-Sleep -Milliseconds (1000 * $a.Sekunden)
+                if ($a.Modus -eq 'abgezogen' -and $a.Zahl -gt 3) { $a.Weg = $true; return }
+                Copy-Item -LiteralPath $quelle -Destination $ziel
+                return
+            }
+            if ($a.Modus -eq 'wirft') {
+                [System.IO.File]::WriteAllBytes($ziel, [byte[]]@(1))
+                throw 'Ein an das System angeschlossenes Gerät funktioniert nicht.'
+            }
             if ($a.Modus -eq 'normal') { Copy-Item -LiteralPath $quelle -Destination $ziel -Force; return }
             if ($a.Modus -eq 'nichts') { return }
             if ($a.Modus -in 'haengt', 'vorab', 'unsichtbar') {
@@ -120,7 +146,7 @@ $global:AttrappeShell = New-AttrappenObjekt @{} @{
             foreach ($geraet in $geraete) { if ($geraet.path -eq $pfad) { return (Get-Knoten $geraet).GetFolder } }
             return $null
         }
-        if (Test-Path -LiteralPath $pfad) { return Get-ZielOrdner }
+        if (-not $global:Attrappe.Weg -and (Test-Path -LiteralPath $pfad)) { return Get-ZielOrdner }
         return $null
     }
 }
@@ -142,4 +168,5 @@ else {
         if ($PSBoundParameters.ContainsKey($name)) { $weitere[$name] = $PSBoundParameters[$name] }
     }
     & $Skript -DcimPath $DcimPath -ListFile $ListFile -WaitSeconds $WaitSeconds -MaxSeconds $MaxSeconds @weitere
+    if ($Modus -eq 'voll') { Write-Output "ABFRAGEN`t$($global:Attrappe.Abfragen)" }
 }

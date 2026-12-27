@@ -193,7 +193,8 @@ class CopyTests(unittest.TestCase):
         )
 
     def test_gibt_frueh_auf_wenn_nichts_mehr_laeuft(self) -> None:
-        for modus, status in (("stockt", "UNSURE"), ("nichts", "FAILED")):
+        # Übergeben ist übergeben: auch ohne sichtbares Ziel nie „nicht kopiert“.
+        for modus in ("stockt", "nichts"):
             with self.subTest(modus):
                 file = self._file(f"{modus}.mp4", "x" * 5000)
                 start = time.monotonic()
@@ -201,7 +202,7 @@ class CopyTests(unittest.TestCase):
                     [file], "-Modus", modus, "-WaitSeconds", "40", "-SettleSeconds", "2"
                 )
                 self.assertLess(time.monotonic() - start, 25)
-                self.assertEqual(lines[-1], [status, "0", file.name])
+                self.assertEqual(lines[-1], ["UNSURE", "0", file.name])
 
     def test_solange_die_quelle_gelesen_wird_gilt_nichts_als_fertig(self) -> None:
         # Auch dann nicht, wenn das Gerät schon die volle Größe nennt.
@@ -223,6 +224,60 @@ class CopyTests(unittest.TestCase):
             lines = self._mit_attrappe([file], "-WaitSeconds", "10")
         self.assertIn(["COPIED", "0", "offen.jpg"], lines)
         self.assertNotIn("RENAMED", [line[0] for line in lines])
+
+    @staticmethod
+    def _stand(lines: list[list[str]]) -> dict[str, str]:
+        """Letzte Meldung je Datei."""
+        return {line[1]: line[0] for line in lines if line[0] not in ("WAIT", "ABFRAGEN")}
+
+    def test_kabel_gezogen_verliert_keine_fertige_datei(self) -> None:
+        # 0 bis 2 kommen an, bei 3 ist das Gerät weg, 4 und 5 gehen nie hinaus.
+        files = [self._file(f"{i}.jpg", "x" * (100 + i)) for i in range(6)]
+        lines = self._mit_attrappe(files, "-Modus", "abgezogen", "-Sekunden", "0.6", "-SettleSeconds", "1")
+        self.assertEqual(
+            self._stand(lines),
+            {"0": "COPIED", "1": "UNSURE", "2": "UNSURE", "3": "UNSURE", "4": "FAILED", "5": "FAILED"},
+        )
+        self.assertNotIn(["QUEUED", "4", "4.jpg"], lines)
+
+    def test_fehler_mitten_in_der_uebergabe_ist_unsicher(self) -> None:
+        files = [self._file("a.jpg", "x" * 100), self._file("b.jpg", "x" * 100)]
+        lines = self._mit_attrappe(files, "-Modus", "wirft", "-SettleSeconds", "1")
+        self.assertEqual(self._stand(lines), {"0": "UNSURE", "1": "UNSURE"})
+
+    def test_voller_ordner_wird_selten_abgefragt(self) -> None:
+        # Jeder Blick in den Ordner dauert so lange wie eine Kopie.
+        files = [self._file(f"{i:02d}.jpg", "x" * 100) for i in range(24)]
+        lines = self._mit_attrappe(files, "-Modus", "voll", "-Sekunden", "0.5")
+        self.assertEqual(set(self._stand(lines).values()), {"COPIED"})
+        # Bestand am Anfang, 2 während der Übergaben, 3 am Ende.
+        self.assertLessEqual(int(lines[-1][1]), 7)
+
+    def test_abbruch_bestaetigt_fertige_dateien(self) -> None:
+        # Echte Windows-Shell, lokaler Ordner.
+        files = [self._file(f"{i}.mp4", str(i) * 20_000_000) for i in range(6)]
+        progress = usbdcim.CopyProgress()
+        gesehen: list[str] = []
+        try:
+            usbdcim.copy_files(
+                str(self.dcim), files, on_line=gesehen.append, progress=progress,
+                stop=lambda: sum(line.startswith("QUEUED") for line in gesehen) >= 3,
+            )
+        except usbdcim.Cancelled:
+            pass
+        fertig = [i for i, f in enumerate(files)
+                  if (self.dcim / f.name).exists() and (self.dcim / f.name).stat().st_size == f.stat().st_size]
+        self.assertGreaterEqual(len(fertig), 2)
+        self.assertEqual((progress.copied, progress.unsure), (fertig, []))
+
+    def test_versteckte_datei_wird_nicht_ueberschrieben(self) -> None:
+        alt = self.dcim / "a.jpg"
+        alt.write_text("alt", encoding="utf-8")
+        subprocess.run(["attrib", "+h", str(alt)], check=True, creationflags=usbdcim.CREATE_NO_WINDOW)
+        neu = self._file("a.jpg", "neu")
+        self.assertEqual(usbdcim.copy_files(str(self.dcim), [neu]), [neu])
+        self.assertEqual(alt.read_text(encoding="utf-8"), "alt")
+        self.assertEqual((self.dcim / "a_2.jpg").read_text(encoding="utf-8"), "neu")
 
     def _kopie_mit_attrappe(self, modus: str, files: list[Path], **kwargs) -> usbdcim.CopyProgress:
         """copy_files mit nachgebildeter Shell; das Ergebnis steht auch nach
